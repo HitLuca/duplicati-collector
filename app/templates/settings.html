@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Settings</h1>
+</div>
+
+{% if not unlocked %}
+<div class="card narrow">
+  <p class="muted">Enter the collector's <code>REPORT_TOKEN</code> to manage alerting.</p>
+  <form method="post" action="/settings" class="unlock">
+    <input type="password" name="token" placeholder="REPORT_TOKEN" autofocus required>
+    <button class="btn" type="submit">Unlock</button>
+  </form>
+</div>
+{% else %}
+<form method="post" action="/settings" class="settings-form">
+  <input type="hidden" name="token" value="{{ token }}">
+
+  <div class="card">
+    <div class="card-head"><h2>Machines</h2></div>
+    {% if machines %}
+    <p class="muted small">Set each machine's Duplicati web UI URL — the dashboard shows an "Open Duplicati" button. Blank falls back to <code>DUPLICATI_URLS</code>.</p>
+    <div class="form-grid">
+      {% for m in machines %}
+      <label class="field"><span>{{ m.name }}</span>
+        <input name="murl:{{ m.name }}" value="{{ m.url or '' }}" placeholder="http://192.168.1.40:8200">
+      </label>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">No machines have reported yet.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h2>Rules</h2></div>
+    <div class="form-grid">
+      <label class="field"><span>Alert on results</span>
+        <input name="ALERT_RESULTS" value="{{ values.ALERT_RESULTS }}" placeholder="Error,Fatal">
+        <small>Comma-separated Duplicati results that trigger an alert.</small>
+      </label>
+      <label class="field"><span>Stale after (hours)</span>
+        <input name="STALE_HOURS" type="number" min="1" value="{{ values.STALE_HOURS }}" placeholder="24">
+        <small>No Success report within this many hours ⇒ stale alert.</small>
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h2>Gotify</h2></div>
+    <div class="form-grid">
+      <label class="field"><span>Server URL</span>
+        <input name="GOTIFY_URL" value="{{ values.GOTIFY_URL }}" placeholder="http://gotify.lan:2346">
+      </label>
+      <label class="field"><span>App token</span>
+        <input name="GOTIFY_TOKEN" type="password" value="{{ values.GOTIFY_TOKEN }}">
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h2>Telegram</h2></div>
+    <div class="form-grid">
+      <label class="field"><span>Bot token</span>
+        <input name="TELEGRAM_BOT_TOKEN" type="password" value="{{ values.TELEGRAM_BOT_TOKEN }}" placeholder="123456:ABC…">
+      </label>
+      <label class="field"><span>Chat ID</span>
+        <input name="TELEGRAM_CHAT_ID" value="{{ values.TELEGRAM_CHAT_ID }}" placeholder="123456789">
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h2>Email (SMTP)</h2></div>
+    <div class="form-grid">
+      <label class="field"><span>Host</span><input name="SMTP_HOST" value="{{ values.SMTP_HOST }}"></label>
+      <label class="field"><span>Port</span><input name="SMTP_PORT" type="number" value="{{ values.SMTP_PORT }}" placeholder="587"></label>
+      <label class="field"><span>User</span><input name="SMTP_USER" value="{{ values.SMTP_USER }}"></label>
+      <label class="field"><span>Password</span><input name="SMTP_PASS" type="password" value="{{ values.SMTP_PASS }}"></label>
+      <label class="field"><span>From</span><input name="SMTP_FROM" value="{{ values.SMTP_FROM }}" placeholder="duplicati@example.lan"></label>
+      <label class="field"><span>To</span><input name="SMTP_TO" value="{{ values.SMTP_TO }}"></label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h2>Weekly digest</h2></div>
+    <div class="form-grid">
+      <label class="field"><span>Mode</span>
+        <select name="WEEKLY_DIGEST">
+          {% for opt in ['off', 'dashboard', 'dashboard+email'] %}
+          <option value="{{ opt }}" {{ 'selected' if (values.WEEKLY_DIGEST or 'off') == opt }}>{{ opt }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field"><span>Day</span>
+        <select name="WEEKLY_DIGEST_DAY">
+          {% for i, day in [(0, 'Monday'), (1, 'Tuesday'), (2, 'Wednesday'), (3, 'Thursday'), (4, 'Friday'), (5, 'Saturday'), (6, 'Sunday')] %}
+          <option value="{{ i }}" {{ 'selected' if (values.WEEKLY_DIGEST_DAY or '0') == i|string }}>{{ day }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    </div>
+  </div>
+
+  <div class="form-actions">
+    <button class="btn" type="submit">Save settings</button>
+    <span class="muted small">Saved values are stored in SQLite and override <code>.env</code>.</span>
+  </div>
+</form>
+{% endif %}
+{% endblock %}

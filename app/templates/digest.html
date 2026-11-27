@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Weekly digest{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Weekly digest</h1>
+</div>
+{% if disabled %}
+<div class="notice">Automatic sending is off (<code>WEEKLY_DIGEST=off</code>). This view still renders on demand; use <code>POST /digest/run</code> to send now.</div>
+{% endif %}
+<p class="muted">Period: last {{ digest.period_days }} days · Generated {{ (now - digest.generated_at)|ago }}</p>
+<div class="card">
+  <table>
+    <thead>
+      <tr><th>Machine</th><th>Job</th><th>Runs</th><th>Success</th><th>Warning</th><th>Error</th><th>Last result</th><th>Last run</th></tr>
+    </thead>
+    <tbody>
+      {% for s in digest.summary %}
+      <tr>
+        <td>{{ s.machine }}</td>
+        <td>{{ s.job }}</td>
+        <td>{{ s.runs }}</td>
+        <td>{{ s.success }}</td>
+        <td>{{ s.warning }}</td>
+        <td>{{ s.error }}</td>
+        <td><span class="badge {{ s.last_result }}">{{ s.last_result }}</span></td>
+        <td><time datetime="{{ s.last_time }}">{{ (now - s.last_time)|ago }}</time></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="8" class="muted">No reports in the last {{ digest.period_days }} days.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

@@ -1,0 +1,15 @@
+{
+  "ParsedResult": "Success",
+  "OperationName": "Backup",
+  "MachineName": "nas",
+  "BackupName": "photos",
+  "Duration": "00:12:34",
+  "SizeOfUploadedFiles": 1234567890,
+  "SizeOfExaminedFiles": 9876543210,
+  "extra": {
+    "%PARSEDRESULT%": "Success",
+    "%backup-name%": "photos",
+    "%machine-name%": "nas",
+    "%OPERATIONNAME%": "Backup"
+  }
+}

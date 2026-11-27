@@ -1,0 +1,28 @@
+# Version control
+.git
+.gitignore
+
+# Python / tooling caches
+.venv
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Runtime data (reports.db lives here — never send it to the daemon)
+data/
+
+# Local secrets and env files (.env holds REPORT_TOKEN / GOTIFY / SMTP creds)
+.env
+.env.*
+
+# Not needed in the image (Dockerfile only copies pyproject.toml, uv.lock, app/)
+tests/
+HANDOFF.md
+docker-compose.yml
+.vscode/
+.python-version
+
+# OS / editor noise
+.DS_Store
+*.log

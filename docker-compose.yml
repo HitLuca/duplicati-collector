@@ -1,0 +1,12 @@
+services:
+  collector:
+    build: .
+    ports:
+      - "8210:8080"
+    env_file:
+      - .env   # copy .env.example to .env; passes GOTIFY_*, SMTP_*, WEEKLY_DIGEST, DUPLICATI_URLS, ...
+    environment:
+      REPORT_TOKEN: ${REPORT_TOKEN:-changeme}
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data

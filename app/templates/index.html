@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Backups{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Backups</h1>
+</div>
+
+<div class="kpis">
+  <div class="kpi"><div class="k">Machines</div><div class="v">{{ kpi.machines }}</div></div>
+  <div class="kpi"><div class="k">Jobs</div><div class="v">{{ kpi.jobs }}</div></div>
+  <div class="kpi"><div class="k">Needs attention</div><div class="v {{ 'danger-text' if kpi.attention else '' }}">{{ kpi.attention }}</div></div>
+  <div class="kpi"><div class="k">Last report</div><div class="v small-v">{{ kpi.last_seen }}</div></div>
+</div>
+
+{% for g in groups %}
+<section class="card" id="machine-{{ g.slug }}">
+  <div class="card-head">
+    <h2>{{ g.machine }}</h2>
+    {% if g.url %}
+    <a class="btn-open" href="{{ g.url }}" target="_blank" rel="noopener">Open Duplicati ↗</a>
+    {% else %}
+    <a class="btn-open ghost" href="/settings">Set URL</a>
+    {% endif %}
+  </div>
+  <table>
+    <thead>
+      <tr><th>Job</th><th>Result</th><th>History</th><th>Duration</th><th>Versions</th><th>Uploaded</th><th>Examined</th><th>Last report</th></tr>
+    </thead>
+    <tbody>
+      {% for row in g.rows %}
+      <tr class="{{ 'stale' if row.stale else '' }}">
+        <td><a href="/job?machine={{ row.machine|urlencode }}&job={{ row.job|urlencode }}">{{ row.job }}</a></td>
+        <td>
+          <span class="badge {{ row.result }}">{{ row.result }}</span>
+          {% if row.live %}<div class="live">live update {{ '%.0f'|format(now - row.live[0]) }}s ago</div>{% endif %}
+        </td>
+        <td>
+          <span class="streak">
+            {%- for s in row.streak %}<span class="seg {{ s }}"></span>{% endfor -%}
+            {%- if not row.streak %}<span class="muted small">—</span>{% endif -%}
+          </span>
+        </td>
+        <td>{{ row.duration|shortdur }}</td>
+        <td>{{ row.versions }}</td>
+        <td>{{ row.uploaded }}</td>
+        <td>{{ row.examined }}</td>
+        <td><time datetime="{{ row.received_at }}">{{ (now - row.received_at)|ago }}</time></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% else %}
+<div class="card empty">No reports received yet.</div>
+{% endfor %}
+{% endblock %}
