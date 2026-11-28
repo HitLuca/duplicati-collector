@@ -8,7 +8,7 @@
 {% if not unlocked %}
 <div class="card narrow">
   <p class="muted">Enter the collector's <code>REPORT_TOKEN</code> to manage alerting.</p>
-  <form method="post" action="/settings" class="unlock">
+  <form method="post" action="/settings/unlock" class="unlock">
     <input type="password" name="token" placeholder="REPORT_TOKEN" autofocus required>
     <button class="btn" type="submit">Unlock</button>
   </form>
@@ -17,39 +17,78 @@
 <form method="post" action="/settings" class="settings-form">
   <input type="hidden" name="token" value="{{ token }}">
 
-  <div class="card">
-    <div class="card-head"><h2>Machines</h2></div>
-    {% if machines %}
-    <p class="muted small">Set each machine's Duplicati web UI URL — the dashboard shows an "Open Duplicati" button. Blank falls back to <code>DUPLICATI_URLS</code>.</p>
-    <div class="form-grid">
-      {% for m in machines %}
-      <label class="field"><span>{{ m.name }}</span>
-        <input name="murl:{{ m.name }}" value="{{ m.url or '' }}" placeholder="http://192.168.1.40:8200">
-      </label>
-      {% endfor %}
-    </div>
-    {% else %}
-    <p class="muted">No machines have reported yet.</p>
-    {% endif %}
+  {% if test_result %}
+  <div class="notice">
+    Test {{ test_result.split(':')[0] }}:
+    {{ 'sent OK' if test_result.endswith(':ok') else 'FAILED — check container logs' }}
   </div>
+  {% endif %}
 
   <div class="card">
     <div class="card-head"><h2>Rules</h2></div>
     <div class="form-grid">
-      <label class="field"><span>Alert on results</span>
-        <input name="ALERT_RESULTS" value="{{ values.ALERT_RESULTS }}" placeholder="Error,Fatal">
-        <small>Comma-separated Duplicati results that trigger an alert.</small>
+      <label class="field"><span>Notify on results</span>
+        <select name="ALERT_RESULTS" multiple size="4">
+          {% for r in result_types %}
+          <option value="{{ r }}" {{ 'selected' if r in alert_results }}>{{ r }}</option>
+          {% endfor %}
+        </select>
+        <small>Every backup whose result is selected fires a notification on each enabled channel below (Gotify, Telegram, email). Hold Ctrl/Cmd for several; include Success to test.</small>
       </label>
       <label class="field"><span>Stale after (hours)</span>
         <input name="STALE_HOURS" type="number" min="1" value="{{ values.STALE_HOURS }}" placeholder="24">
-        <small>No Success report within this many hours ⇒ stale alert.</small>
+        <small>No Success report within this many hours ⇒ stale alert (fallback when per-job interval not set).</small>
       </label>
     </div>
   </div>
 
   <div class="card">
-    <div class="card-head"><h2>Gotify</h2></div>
+    <div class="card-head"><h2>Job intervals</h2></div>
+    <p class="muted small">Override the global stale threshold per job. Blank = use global <code>Stale after</code> setting.</p>
+    {% if machines %}
     <div class="form-grid">
+      {% for m in machines %}
+      <div class="machine-group">
+        <h3>{{ m.machine }}</h3>
+        {% for r in m.rows %}
+        {% set jkey = (m.machine, r.job) %}
+        {% set jval = job_intervals_raw.get(jkey, '') %}
+        {% set jnum_raw = jval.split('_')[0] if '_' in jval else jval %}
+        {% set jnum = jnum_raw|float|int if jnum_raw|float == jnum_raw|float|int else jnum_raw %}
+        {% set junit = jval.split('_')[1] if '_' in jval else 'hours' %}
+        <label class="field interval-field">
+          <span>{{ r.job }}</span>
+          <div class="interval-input">
+            <input name="jint:{{ m.machine }}:{{ r.job }}" type="number" step="0.5" min="0.5"
+                   placeholder="e.g. 1" value="{{ jnum }}">
+            <select name="jint_unit:{{ m.machine }}:{{ r.job }}">
+              <option value="hours" {{ 'selected' if junit == 'hours' }}>Hours</option>
+              <option value="days" {{ 'selected' if junit == 'days' }}>Days</option>
+              <option value="weeks" {{ 'selected' if junit == 'weeks' }}>Weeks</option>
+              <option value="months" {{ 'selected' if junit == 'months' }}>Months</option>
+            </select>
+          </div>
+          <small>Expected time between backups</small>
+        </label>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">No jobs have reported yet.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h2>Gotify</h2>
+      <button class="btn-test card-test" type="submit" formaction="/settings/test"
+              formmethod="post" name="channel" value="gotify">Send test</button>
+    </div>
+    <div class="form-grid">
+      <label class="field"><span>Enabled</span>
+        <input name="GOTIFY_ENABLED" type="checkbox" value="1" {{ 'checked' if values.GOTIFY_ENABLED == '1' }}>
+        <small>Unchecked = disabled, even if URL/token are set.</small>
+      </label>
       <label class="field"><span>Server URL</span>
         <input name="GOTIFY_URL" value="{{ values.GOTIFY_URL }}" placeholder="http://gotify.lan:2346">
       </label>
@@ -60,8 +99,15 @@
   </div>
 
   <div class="card">
-    <div class="card-head"><h2>Telegram</h2></div>
+    <div class="card-head"><h2>Telegram</h2>
+      <button class="btn-test card-test" type="submit" formaction="/settings/test"
+              formmethod="post" name="channel" value="telegram">Send test</button>
+    </div>
     <div class="form-grid">
+      <label class="field"><span>Enabled</span>
+        <input name="TELEGRAM_ENABLED" type="checkbox" value="1" {{ 'checked' if values.TELEGRAM_ENABLED == '1' }}>
+        <small>Unchecked = disabled, even if token/chat are set.</small>
+      </label>
       <label class="field"><span>Bot token</span>
         <input name="TELEGRAM_BOT_TOKEN" type="password" value="{{ values.TELEGRAM_BOT_TOKEN }}" placeholder="123456:ABC…">
       </label>
@@ -72,8 +118,15 @@
   </div>
 
   <div class="card">
-    <div class="card-head"><h2>Email (SMTP)</h2></div>
+    <div class="card-head"><h2>Email (SMTP)</h2>
+      <button class="btn-test card-test" type="submit" formaction="/settings/test"
+              formmethod="post" name="channel" value="smtp">Send test</button>
+    </div>
     <div class="form-grid">
+      <label class="field"><span>Enabled</span>
+        <input name="SMTP_ENABLED" type="checkbox" value="1" {{ 'checked' if values.SMTP_ENABLED == '1' }}>
+        <small>Unchecked = disabled, even if all SMTP fields are set.</small>
+      </label>
       <label class="field"><span>Host</span><input name="SMTP_HOST" value="{{ values.SMTP_HOST }}"></label>
       <label class="field"><span>Port</span><input name="SMTP_PORT" type="number" value="{{ values.SMTP_PORT }}" placeholder="587"></label>
       <label class="field"><span>User</span><input name="SMTP_USER" value="{{ values.SMTP_USER }}"></label>

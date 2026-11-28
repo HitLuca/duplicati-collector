@@ -1,10 +1,12 @@
 """Alerting: Gotify + Telegram push, SMTP email, and the weekly digest.
 
 All configuration is read through `config.get`, so values saved on the Settings
-page (SQLite) take precedence over environment variables.
+page (SQLite) take precedence over environment variables. Send failures are
+logged on the "duplicati-collector" logger.
 """
 
 import json
+import logging
 import smtplib
 import ssl
 import urllib.request
@@ -12,14 +14,22 @@ from email.message import EmailMessage
 
 from . import config
 
+log = logging.getLogger("duplicati-collector")
+
 
 def _alert_results() -> set[str]:
     return {r.strip() for r in config.get("ALERT_RESULTS", "Error,Fatal").split(",") if r.strip()}
 
 
+def _channel_enabled(name: str) -> bool:
+    """Check if a channel is explicitly enabled (blank env = disabled unless UI saves '1')."""
+    val = config.get(name)
+    return val is not None and val.strip() == "1"
+
+
 def _smtp_config() -> dict | None:
     host = config.get("SMTP_HOST")
-    if not host:
+    if not host or not _channel_enabled("SMTP_ENABLED"):
         return None
     try:
         port = int(config.get("SMTP_PORT", "587") or "587")
@@ -37,6 +47,8 @@ def _smtp_config() -> dict | None:
 
 def gotify(title: str, message: str, priority: int = 8) -> bool:
     """POST to Gotify's message API; returns False when not configured or on error."""
+    if not _channel_enabled("GOTIFY_ENABLED"):
+        return False
     url = config.get("GOTIFY_URL")
     token = config.get("GOTIFY_TOKEN")
     if not url or not token:
@@ -49,13 +61,19 @@ def gotify(title: str, message: str, priority: int = 8) -> bool:
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status == 200
-    except OSError:
+            if resp.status == 200:
+                return True
+            log.warning("gotify HTTP %s for %r", resp.status, title)
+            return False
+    except OSError as exc:
+        log.warning("gotify send to %s failed: %s", url, exc)
         return False
 
 
 def telegram(text: str) -> bool:
     """POST to the Telegram Bot API; returns False when not configured or on error."""
+    if not _channel_enabled("TELEGRAM_ENABLED"):
+        return False
     token = config.get("TELEGRAM_BOT_TOKEN")
     chat_id = config.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
@@ -72,8 +90,12 @@ def telegram(text: str) -> bool:
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status == 200
-    except OSError:
+            if resp.status == 200:
+                return True
+            log.warning("telegram HTTP %s", resp.status)
+            return False
+    except OSError as exc:
+        log.warning("telegram send failed: %s", exc)
         return False
 
 
@@ -83,7 +105,7 @@ def notify(title: str, message: str, priority: int = 8) -> bool:
 
 
 def smtp_send(subject: str, body: str, html: str | None = None) -> bool:
-    """Send email via SMTP; returns False when not configured or on error."""
+    """Send email via SMTP (STARTTLS); returns False when not configured or on error."""
     cfg = _smtp_config()
     if not cfg or not cfg["from"] or not cfg["to"]:
         return False
@@ -102,13 +124,32 @@ def smtp_send(subject: str, body: str, html: str | None = None) -> bool:
                 s.login(cfg["user"], cfg["password"])
             s.send_message(msg)
         return True
-    except OSError:
+    except OSError as exc:
+        log.warning("smtp send via %s:%s failed: %s", cfg["host"], cfg["port"], exc)
         return False
 
 
-def alert_failed_report(fields: dict) -> bool:
-    """Alert when a completion report's result is in ALERT_RESULTS (default Error,Fatal)."""
-    if fields.get("result") not in _alert_results():
+def alert_report(fields: dict) -> bool:
+    """Fire on every backup whose result is in ALERT_RESULTS, on ALL channels
+    (Gotify, Telegram, and SMTP email). Include Success in ALERT_RESULTS to
+    test every channel on a successful backup."""
+    result = fields.get("result")
+    if result not in _alert_results():
         return False
-    title = f"Duplicati {fields.get('result')}: {fields.get('machine')}/{fields.get('job')}"
-    return notify(title, str(fields.get("message") or fields.get("operation") or "")[:500])
+    machine, job = fields.get("machine"), fields.get("job")
+    title = f"Duplicati {result}: {machine}/{job}"
+    body = str(fields.get("message") or fields.get("operation") or "")[:500]
+    details = str(fields.get("details") or "").strip()
+    if details:
+        body = f"{body}\n{details}"[:600] if body else details[:600]
+    g = gotify(title, body)
+    t = telegram(f"{title}\n{body}")
+    e = smtp_send(title, body)
+    if g or t or e:
+        log.info("alert %s/%s (%s): gotify=%s telegram=%s smtp=%s", machine, job, result, g, t, e)
+    else:
+        log.warning(
+            "alert %s/%s (%s) reached no channel (gotify=%s telegram=%s smtp=%s)",
+            machine, job, result, g, t, e,
+        )
+    return g or t or e

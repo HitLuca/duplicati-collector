@@ -32,6 +32,7 @@
         <td><a href="/job?machine={{ row.machine|urlencode }}&job={{ row.job|urlencode }}">{{ row.job }}</a></td>
         <td>
           <span class="badge {{ row.result }}">{{ row.result }}</span>
+          {% if row.details %}<div class="muted small">{{ row.details }}</div>{% endif %}
           {% if row.live %}<div class="live">live update {{ '%.0f'|format(now - row.live[0]) }}s ago</div>{% endif %}
         </td>
         <td>

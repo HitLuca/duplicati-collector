@@ -33,17 +33,6 @@
         </a>
       </nav>
 
-      {% if machines %}
-      <nav class="nav">
-        <div class="label">Machines</div>
-        {% for m in machines %}
-        <a href="/#machine-{{ m.slug }}"><span class="m-dot"></span>{{ m.name }}</a>
-        {% endfor %}
-      </nav>
-      {% endif %}
-
-      <div class="spacer"></div>
-
       <div class="sidebar-foot">
         <span class="status-pill {{ '' if healthy else 'bad' }}">
           <span class="dot"></span>{{ 'All jobs healthy' if healthy else 'Needs attention' }}

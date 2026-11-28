@@ -109,6 +109,17 @@ def test_job_history_page(client):
     assert "/job?machine=nas&job=photos" in client.get("/").text
 
 
+def test_error_details_shown_on_dashboard_and_history(client):
+    body = json.dumps({
+        "Data": {"ParsedResult": "Error", "MainOperation": "Backup",
+                 "Errors": [{"Message": "disk full"}]},
+        "Extra": {"machine-name": "nas", "backup-name": "photos"},
+    }).encode()
+    client.post("/report?token=secret", content=body, headers={"content-type": "application/json"})
+    assert "disk full" in client.get("/").text
+    assert "disk full" in client.get("/job?machine=nas&job=photos").text
+
+
 def test_alert_fires_on_error_only(client, monkeypatch):
     sent = []
     monkeypatch.setattr(alerts, "gotify", lambda t, m, priority=8: sent.append(t) or True)
@@ -174,3 +185,161 @@ def test_machine_url_set_from_settings(tmp_path, monkeypatch):
 
     dash = c.get("/").text
     assert 'href="http://nas.lan:8200"' in dash and "Open Duplicati" in dash
+
+
+def test_alert_results_multiselect_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_TOKEN", "secret")
+    c = TestClient(create_app())
+
+    resp = c.post("/settings", data={
+        "token": "secret",
+        "ALERT_RESULTS": ["Success", "Warning", "Fatal"],
+    }, follow_redirects=False)
+    assert resp.status_code == 303
+    assert alerts.config.get("ALERT_RESULTS") == "Success,Warning,Fatal"
+
+    page = c.get("/settings?token=secret").text
+    for r in ["Success", "Warning", "Fatal"]:
+        assert f'value="{r}" selected' in page
+    assert 'value="Error" selected' not in page
+
+
+def test_email_fires_only_on_selected_result(client, monkeypatch):
+    emailed = []
+    monkeypatch.setattr(alerts, "gotify", lambda *a, **k: False)
+    monkeypatch.setattr(alerts, "telegram", lambda *a, **k: False)
+    monkeypatch.setattr(alerts, "smtp_send", lambda s, b, html=None: emailed.append(s) or True)
+
+    _post_json(client, "report_success.json")  # Success is not in the default Error,Fatal
+    assert emailed == []
+    _post_form(client, "report_error.form")     # Error is
+    assert len(emailed) == 1 and "Error" in emailed[0]
+
+
+def test_settings_test_button(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_TOKEN", "secret")
+    c = TestClient(create_app())
+    monkeypatch.setattr(alerts, "smtp_send", lambda *a, **k: True)
+
+    resp = c.post("/settings/test", data={"token": "secret", "channel": "smtp"},
+                  follow_redirects=False)
+    assert resp.status_code == 200
+    assert "sent OK" in resp.text
+
+
+def test_settings_test_uses_typed_values(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_TOKEN", "secret")
+    c = TestClient(create_app())
+    seen = {}
+    monkeypatch.setattr(alerts, "telegram",
+                        lambda text: seen.setdefault("token", alerts.config.get("TELEGRAM_BOT_TOKEN")) or True)
+
+    c.post("/settings/test", data={"token": "secret", "channel": "telegram",
+                                   "TELEGRAM_BOT_TOKEN": "typed-not-saved"})
+    assert seen["token"] == "typed-not-saved"          # tested the typed value
+    assert not alerts.config.get("TELEGRAM_BOT_TOKEN")  # but it was not persisted
+
+
+def test_unlock_does_not_wipe_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_TOKEN", "secret")
+    c = TestClient(create_app())
+    c.post("/settings", data={"token": "secret", "GOTIFY_URL": "http://saved"},
+           follow_redirects=False)
+    assert alerts.config.get("GOTIFY_URL") == "http://saved"
+
+    c.post("/settings/unlock", data={"token": "secret"}, follow_redirects=False)
+    assert alerts.config.get("GOTIFY_URL") == "http://saved"
+    assert 'value="http://saved"' in c.get("/settings?token=secret").text
+
+
+def test_blank_setting_falls_back_to_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_TOKEN", "secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "env-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "env-chat")
+    c = TestClient(create_app())
+    # env values are shown in the form
+    assert 'value="env-token"' in c.get("/settings?token=secret").text
+
+    # saving with the Telegram fields blank must not shadow .env
+    c.post("/settings", data={"token": "secret", "GOTIFY_URL": "http://g"},
+           follow_redirects=False)
+    assert alerts.config.get("TELEGRAM_BOT_TOKEN") == "env-token"
+    assert alerts.config.get("TELEGRAM_CHAT_ID") == "env-chat"
+
+
+def test_legacy_empty_override_is_cleaned(tmp_path, monkeypatch):
+    import sqlite3
+    from pathlib import Path
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "env-token")
+    create_app()  # creates the DB
+    con = sqlite3.connect(Path(tmp_path) / "reports.db")
+    con.execute("INSERT INTO settings (key, value) VALUES ('TELEGRAM_BOT_TOKEN', '')")
+    con.commit()
+    con.close()
+
+    create_app()  # restart: empty override dropped, env applies
+    assert alerts.config.get("TELEGRAM_BOT_TOKEN") == "env-token"
+
+
+def test_channel_enabled_toggles_respected(monkeypatch):
+    """_channel_enabled respects the ENABLED flags."""
+    monkeypatch.setenv("GOTIFY_ENABLED", "")
+    monkeypatch.setenv("TELEGRAM_ENABLED", "")
+    monkeypatch.setenv("SMTP_ENABLED", "")
+    assert alerts._channel_enabled("GOTIFY_ENABLED") is False
+    assert alerts._channel_enabled("TELEGRAM_ENABLED") is False
+    assert alerts._channel_enabled("SMTP_ENABLED") is False
+
+    monkeypatch.setenv("GOTIFY_ENABLED", "1")
+    monkeypatch.setenv("SMTP_ENABLED", "1")
+    assert alerts._channel_enabled("GOTIFY_ENABLED") is True
+    assert alerts._channel_enabled("TELEGRAM_ENABLED") is False
+    assert alerts._channel_enabled("SMTP_ENABLED") is True
+
+
+def test_per_job_stale_interval_overrides_global(tmp_path, monkeypatch):
+    """Per-job interval in Settings overrides global STALE_HOURS for stale detection."""
+    import sqlite3
+    import time
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_TOKEN", "secret")
+    c = TestClient(create_app())
+
+    c.post("/settings/unlock", data={"token": "secret"}, follow_redirects=False)
+    c.post("/settings", data={
+        "token": "secret",
+        "STALE_HOURS": "12",           # global: 12h
+        "jint:nas:daily": "24",        # daily job: 24h
+        "jint:nas:biweekly": "336",    # biweekly: 336h
+    }, follow_redirects=False)
+
+    # Insert reports at different ages
+    con = sqlite3.connect(tmp_path / "reports.db")
+    now = time.time()
+    con.execute("INSERT INTO reports (received_at, machine, job, result, raw) VALUES (?,?,?,?,?)",
+                (now - 20*3600, "nas", "daily", "Success", "{}"))     # 20h < 24h -> OK
+    con.execute("INSERT INTO reports (received_at, machine, job, result, raw) VALUES (?,?,?,?,?)",
+                (now - 30*3600, "nas", "biweekly", "Success", "{}"))  # 30h < 336h -> OK
+    con.execute("INSERT INTO reports (received_at, machine, job, result, raw) VALUES (?,?,?,?,?)",
+                (now - 15*3600, "nas", "noplain", "Success", "{}"))   # 15h > 12h -> stale
+    con.commit()
+    con.close()
+
+    resp = c.get("/")
+    # Check each job's row for stale class
+    for job, should_be_stale in [("daily", False), ("biweekly", False), ("noplain", True)]:
+        # Find the <tr> containing this job
+        idx = resp.text.index(f'<td><a href="/job?machine=nas&job={job}">')
+        row_start = resp.text.rfind("<tr", 0, idx)
+        row_end = resp.text.find("</tr>", idx) + 5
+        row_html = resp.text[row_start:row_end]
+        is_stale = 'class="stale"' in row_html
+        assert is_stale == should_be_stale, f"{job}: expected stale={should_be_stale}, got {is_stale}"

@@ -11,7 +11,7 @@
       <tr><th>When</th><th>Operation</th><th>Result</th><th>Duration</th><th>Uploaded</th><th>Examined</th><th>Message</th></tr>
     </thead>
     <tbody>
-      {% for received_at, operation, result, duration, uploaded, examined, message in rows %}
+      {% for received_at, operation, result, duration, uploaded, examined, message, details in rows %}
       <tr>
         <td><time>{{ (now - received_at)|ago }}</time></td>
         <td>{{ operation }}</td>
@@ -19,7 +19,7 @@
         <td>{{ duration|shortdur }}</td>
         <td>{{ uploaded }}</td>
         <td>{{ examined }}</td>
-        <td>{{ message }}</td>
+        <td>{{ message }}{% if details %}<div class="muted small">{{ details }}</div>{% endif %}</td>
       </tr>
       {% else %}
       <tr><td colspan="7" class="muted">No reports for this job.</td></tr>

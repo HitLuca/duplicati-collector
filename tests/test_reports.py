@@ -25,6 +25,44 @@ def test_parse_form_report():
     assert fields["job"] == "photos"
     assert fields["result"] == "Error"
     assert fields["message"] == "The backup failed: disk full"
+    assert fields["details"] == ""
+
+
+def test_parse_details_from_log_lines():
+    # Duplicati 2.4.1.1 sends no Data.Errors list; the failure is in top-level LogLines.
+    body = json.dumps({
+        "Data": {"ParsedResult": "Fatal", "ErrorsActualLength": 1},
+        "LogLines": [
+            ("2026-11-28 12:49:26 +01 - [Error-Duplicati.Library.Main.Controller-FailedOperation]: "
+             "The operation Backup has failed\n"
+             "System.Net.Sockets.SocketException (0xFFFDFFFF): Name or service not known\n"
+             "   at Renci.SshNet.Abstractions.SocketAbstraction.ConnectAsync(Socket socket)\n"),
+            ("2026-11-28 12:49:20 +01 - [Information-Duplicati.Library.Main.Controller-"
+             "StartingOperation]: starting"),
+        ],
+        # Duplicates the log message and adds a stack trace: deduped and trimmed.
+        "Exception": ("System.Net.Sockets.SocketException (0xFFFDFFFF): Name or service not known\n"
+                      "   at Renci.SshNet.Abstractions.SocketAbstraction.ConnectAsync(Socket socket)\n"),
+    }).encode()
+    fields = parse_payload("application/json", body)
+    assert fields["details"] == (
+        "Error: The operation Backup has failed — "
+        "System.Net.Sockets.SocketException (0xFFFDFFFF): Name or service not known"
+    )
+
+
+def test_parse_error_details_from_data():
+    # Real reports carry what went wrong in Data.Errors/Data.Warnings + Exception.
+    body = json.dumps({
+        "Data": {
+            "ParsedResult": "Error",
+            "Errors": [{"Message": "disk full", "Type": "Error"}, "plain string error"],
+            "Warnings": [{"Message": "file locked: /tmp/x"}],
+        },
+        "Exception": {"Message": "fatal crash"},
+    }).encode()
+    fields = parse_payload("application/json", body)
+    assert fields["details"] == "disk full; plain string error; file locked: /tmp/x; fatal crash"
 
 
 def test_parse_garbage_never_raises():

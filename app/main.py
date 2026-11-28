@@ -1,5 +1,6 @@
 """duplicati-collector: receive Duplicati reports, show status, expose health."""
 
+import logging
 import os
 import re
 import sqlite3
@@ -17,6 +18,11 @@ from fastapi.templating import Jinja2Templates
 from . import alerts, config
 from .reports import parse_payload
 
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+
 LIVE_TTL_SECONDS = 300
 
 _SCHEMA = """
@@ -25,7 +31,7 @@ CREATE TABLE IF NOT EXISTS reports (
     received_at REAL NOT NULL,
     machine TEXT, job TEXT, operation TEXT, result TEXT,
     duration TEXT, uploaded TEXT, examined TEXT, versions TEXT, message TEXT,
-    raw TEXT NOT NULL
+    details TEXT, raw TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -35,16 +41,25 @@ CREATE TABLE IF NOT EXISTS machine_urls (
     machine TEXT PRIMARY KEY,
     url TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS job_intervals (
+    machine TEXT NOT NULL,
+    job TEXT NOT NULL,
+    hours REAL NOT NULL,
+    PRIMARY KEY (machine, job)
+);
 """
 
 # Env names that can be set from the Settings page (saved to SQLite, override env).
 _UI_SETTINGS = (
     "ALERT_RESULTS", "STALE_HOURS",
-    "GOTIFY_URL", "GOTIFY_TOKEN",
-    "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
-    "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_FROM", "SMTP_TO",
+    "GOTIFY_URL", "GOTIFY_TOKEN", "GOTIFY_ENABLED",
+    "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ENABLED",
+    "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_FROM", "SMTP_TO", "SMTP_ENABLED",
     "WEEKLY_DIGEST", "WEEKLY_DIGEST_DAY",
 )
+
+# Duplicati parsed-result values, in order, for the alert combobox.
+_RESULT_TYPES = ("Success", "Warning", "Error", "Fatal")
 
 
 def _env_machine_urls() -> dict[str, str]:
@@ -104,6 +119,11 @@ def create_app() -> FastAPI:
     db.executescript(_SCHEMA)
     if "versions" not in {r[1] for r in db.execute("PRAGMA table_info(reports)")}:
         db.execute("ALTER TABLE reports ADD COLUMN versions TEXT")
+    if "details" not in {r[1] for r in db.execute("PRAGMA table_info(reports)")}:
+        db.execute("ALTER TABLE reports ADD COLUMN details TEXT")
+    # Blank overrides shadow .env; drop them so env values take effect (an empty
+    # field in the UI now means "fall back to env / default").
+    db.execute("DELETE FROM settings WHERE value = ''")
     db.commit()
     config.load(dict(db.execute("SELECT key, value FROM settings").fetchall()))
     lock = threading.Lock()
@@ -126,7 +146,7 @@ def create_app() -> FastAPI:
         with lock:
             rows = db.execute(
                 "SELECT machine, job, operation, result, duration, uploaded,"
-                " examined, message, received_at, versions FROM reports ORDER BY id DESC"
+                " examined, message, received_at, versions, details FROM reports ORDER BY id DESC"
             ).fetchall()
         seen, out = set(), []
         for row in rows:
@@ -136,12 +156,54 @@ def create_app() -> FastAPI:
                 out.append(row)
         return out
 
-    def stale_cutoff() -> float:
+    def _parse_interval(value: str) -> float:
+        """Convert stored interval string (e.g., '1_months', '7_days') to hours."""
+        if not value:
+            return 0.0
+        parts = value.split("_", 1)
         try:
-            hours = float(config.get("STALE_HOURS", "24") or "24")
+            num = float(parts[0])
         except ValueError:
-            hours = 24.0
+            return 0.0
+        unit = parts[1] if len(parts) > 1 else "hours"
+        mult = {"hours": 1, "days": 24, "weeks": 168, "months": 720}.get(unit, 1)
+        return num * mult
+
+
+    def job_interval_map() -> dict[tuple[str, str], float]:
+        """(machine, job) -> expected hours between backups; empty means use global STALE_HOURS."""
+        with lock:
+            rows = db.execute("SELECT machine, job, hours FROM job_intervals").fetchall()
+        return {(m, j): _parse_interval(h) for m, j, h in rows if _parse_interval(h) > 0}
+
+
+    def job_interval_raw_map() -> dict[tuple[str, str], str]:
+        """(machine, job) -> raw stored string (e.g., '1_months') for template unit selector."""
+        with lock:
+            rows = db.execute("SELECT machine, job, hours FROM job_intervals").fetchall()
+        return {(m, j): h for m, j, h in rows if h}
+
+    def stale_cutoff(hours: float | None = None) -> float:
+        """Global stale cutoff (used when no per-job interval is set)."""
+        if hours is None:
+            try:
+                hours = float(config.get("STALE_HOURS", "24") or "24")
+            except ValueError:
+                hours = 24.0
         return time.time() - hours * 3600
+
+    def is_stale(row: tuple) -> bool:
+        """Check if a single latest_rows row is stale, using per-job interval if set."""
+        machine, job, result, received_at = row[0], row[1], row[3], row[8]
+        if result != "Success":
+            return True
+        intervals = job_interval_map()
+        key = (machine, job)
+        hours = intervals.get(key)
+        return received_at < stale_cutoff(hours)
+
+    def stale_jobs() -> list[tuple]:
+        return [row for row in latest_rows() if is_stale(row)]
 
     def streak_map(limit: int = 20, scan: int = 2000) -> dict:
         """Recent results per (machine, job), oldest->newest, for the history bars."""
@@ -175,8 +237,7 @@ def create_app() -> FastAPI:
         return [{"name": n, "slug": _slug(n), "url": urls.get(n)} for n in names]
 
     def jobs_healthy() -> bool:
-        cutoff = stale_cutoff()
-        return all(row[3] == "Success" and row[8] >= cutoff for row in latest_rows())
+        return all(not is_stale(row) for row in latest_rows())
 
     @app.post("/report")
     async def report(request: Request, token: str | None = Query(None)):
@@ -186,19 +247,19 @@ def create_app() -> FastAPI:
         with lock:
             db.execute(
                 "INSERT INTO reports (received_at, machine, job, operation, result,"
-                " duration, uploaded, examined, versions, message, raw)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " duration, uploaded, examined, versions, message, details, raw)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     time.time(),
                     fields["machine"], fields["job"], fields["operation"], fields["result"],
                     str(fields["duration"] or ""), str(fields["uploaded"] or ""),
                     str(fields["examined"] or ""), str(fields["versions"] or ""),
-                    str(fields["message"] or ""),
+                    str(fields["message"] or ""), str(fields["details"] or ""),
                     body.decode("utf-8", "replace"),
                 ),
             )
             db.commit()
-        alerts.alert_failed_report(fields)
+        alerts.alert_report(fields)
         return {"ok": True}
 
     @app.post("/live")
@@ -218,20 +279,20 @@ def create_app() -> FastAPI:
                 if now - ts > LIVE_TTL_SECONDS:
                     del live[key]
             live_snapshot = dict(live)
-        cutoff = stale_cutoff()
         streaks = streak_map()
         rows = []
-        for machine, job, operation, result, duration, uploaded, examined, message, received_at, versions in latest_rows():
+        for machine, job, operation, result, duration, uploaded, examined, message, received_at, versions, details in latest_rows():
             rows.append({
                 "machine": machine or "?",
                 "job": job or "?",
                 "operation": operation or "",
                 "result": result or "Unknown",
-                "stale": result != "Success" or received_at < cutoff,
+                "stale": is_stale((machine, job, operation, result, duration, uploaded, examined, message, received_at, versions, details)),
                 "duration": duration,
                 "uploaded": uploaded,
                 "examined": examined,
                 "versions": versions or "",
+                "details": details or "",
                 "received_at": received_at,
                 "streak": streaks.get((machine, job), []),
                 "live": live_snapshot.get((machine, job)),
@@ -245,6 +306,7 @@ def create_app() -> FastAPI:
                     "machine": machine or "?", "job": job or "?",
                     "operation": fields["operation"] or "", "result": "Running", "stale": False,
                     "duration": "", "uploaded": "", "examined": "", "versions": "",
+                    "details": "",
                     "received_at": ts, "live": (ts, fields),
                     "streak": streaks.get((machine, job), []),
                 })
@@ -266,7 +328,7 @@ def create_app() -> FastAPI:
     async def job_history(request: Request, machine: str = "", job: str = ""):
         with lock:
             rows = db.execute(
-                "SELECT received_at, operation, result, duration, uploaded, examined, message"
+                "SELECT received_at, operation, result, duration, uploaded, examined, message, details"
                 " FROM reports WHERE machine IS ? AND job IS ? ORDER BY id DESC LIMIT 100",
                 (machine or None, job or None),
             ).fetchall()
@@ -274,10 +336,6 @@ def create_app() -> FastAPI:
             "machine": machine, "job": job, "rows": rows, "now": time.time(),
             "active": "dashboard", "machines": machine_nav(), "healthy": jobs_healthy(),
         })
-
-    def stale_jobs() -> list[tuple]:
-        cutoff = stale_cutoff()
-        return [row for row in latest_rows() if row[3] != "Success" or row[8] < cutoff]
 
     def watch_stale(alerted: set) -> None:
         interval = float(os.environ.get("STALE_CHECK_SECONDS", "300"))
@@ -287,20 +345,25 @@ def create_app() -> FastAPI:
                 (row[0], row[1]): row
                 for row in stale_jobs()
             }
-            hours = config.get("STALE_HOURS", "24")
             for key, row in stale.items():
                 if key not in alerted:
                     alerted.add(key)
-                    alerts.notify(f"Duplicati stale: {row[0]}/{row[1]}",
-                                  f"no Success report within {hours}h")
+                    machine, job = row[0], row[1]
+                    intervals = job_interval_map()
+                    hours = intervals.get((machine, job))
+                    if hours:
+                        msg = f"no Success report within {hours}h (per-job interval)"
+                    else:
+                        hours = float(config.get("STALE_HOURS", "24") or "24")
+                        msg = f"no Success report within {hours}h"
+                    alerts.notify(f"Duplicati stale: {machine}/{job}", msg)
             alerted.intersection_update(stale)
 
     threading.Thread(target=watch_stale, args=(set(),), daemon=True).start()
 
     @app.get("/health")
     async def health():
-        cutoff = stale_cutoff()
-        ok = all(row[3] == "Success" and row[8] >= cutoff for row in latest_rows())
+        ok = all(not is_stale(row) for row in latest_rows())
         return JSONResponse({"status": "ok" if ok else "stale"}, status_code=200 if ok else 503)
 
     # Weekly digest
@@ -453,34 +516,127 @@ def create_app() -> FastAPI:
     def _base_ctx(active: str) -> dict:
         return {"active": active, "machines": machine_nav(), "healthy": jobs_healthy()}
 
-    @app.get("/settings", response_class=HTMLResponse)
-    async def settings_page(request: Request, token: str | None = Query(None)):
+    def _settings_ctx(token: str | None, test_result: str = "",
+                      values: dict | None = None, alert_source: str | None = None) -> dict:
         unlocked = token_valid(token)
-        ctx = _base_ctx("settings") | {
+        # Use grouped machines (with job rows) like the dashboard for the Job intervals section
+        groups = _group_by_machine(
+            [{
+                "machine": m, "job": j, "operation": o, "result": r, "stale": False,
+                "duration": d, "uploaded": up, "examined": ex, "versions": v,
+                "details": det, "received_at": ts, "streak": [], "live": None
+            } for m, j, o, r, d, up, ex, msg, ts, v, det in latest_rows()],
+            url_map()
+        )
+        ctx = {"active": "settings", "machines": groups, "healthy": jobs_healthy()} | {
             "unlocked": unlocked, "token": token or "", "now": time.time(),
+            "test_result": test_result,
         }
         if unlocked:
-            ctx["values"] = {k: config.get(k) for k in _UI_SETTINGS}
-        return templates.TemplateResponse(request, "settings.html", ctx)
+            if values is None:
+                values = {k: config.get(k) for k in _UI_SETTINGS}
+            if alert_source is None:
+                alert_source = config.get("ALERT_RESULTS", "Error,Fatal")
+            ctx["values"] = values
+            ctx["result_types"] = list(_RESULT_TYPES)
+            ctx["alert_results"] = [r.strip() for r in alert_source.split(",") if r.strip()]
+            ctx["job_intervals"] = job_interval_map()         # parsed hours for stale logic
+            ctx["job_intervals_raw"] = job_interval_raw_map()  # raw strings for template
+        return ctx
+
+    @app.get("/settings", response_class=HTMLResponse)
+    async def settings_page(request: Request, token: str | None = Query(None),
+                            test: str = ""):
+        return templates.TemplateResponse(
+            request, "settings.html", _settings_ctx(token, test)
+        )
+
+    @app.post("/settings/unlock")
+    async def settings_unlock(request: Request, token: str | None = Query(None)):
+        """Validate the token, then go to the page. Never saves (so it can't wipe)."""
+        body = await request.body()
+        pairs = parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
+        supplied = next((v for k, v in pairs if k == "token"), None) or token
+        check_token(supplied)
+        return RedirectResponse(url=f"/settings?token={quote(str(supplied))}", status_code=303)
+
+    @app.post("/settings/test")
+    async def settings_test(request: Request, token: str | None = Query(None)):
+        """Send a test on one channel using the values currently in the form (even
+        unsaved), then re-render the page with those values kept and the result."""
+        body = await request.body()
+        pairs = parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
+        supplied = next((v for k, v in pairs if k == "token"), None) or token
+        check_token(supplied)
+        channel = next((v for k, v in pairs if k == "channel"), "")
+        posted = {k: "" for k in _UI_SETTINGS}
+        posted["ALERT_RESULTS"] = ",".join(v for k, v in pairs if k == "ALERT_RESULTS")
+        for k, v in pairs:
+            if k in _UI_SETTINGS and k != "ALERT_RESULTS":
+                posted[k] = v
+        previous = config.snapshot()
+        config.set_values(posted)  # test what's typed; restored below, not persisted
+        try:
+            ok = False
+            if channel == "gotify":
+                ok = alerts.gotify("duplicati-collector test", "Gotify test notification")
+            elif channel == "telegram":
+                ok = alerts.telegram("duplicati-collector test\nTelegram test notification")
+            elif channel == "smtp":
+                ok = alerts.smtp_send("duplicati-collector test", "Email (SMTP) test notification")
+        finally:
+            config.restore(previous)
+        result = f"{channel}:{'ok' if ok else 'fail'}"
+        return templates.TemplateResponse(
+            request, "settings.html",
+            _settings_ctx(supplied, result, posted, posted.get("ALERT_RESULTS", "")),
+        )
 
     @app.post("/settings")
     async def settings_save(request: Request, token: str | None = Query(None)):
         body = await request.body()
-        form = dict(parse_qsl(body.decode("utf-8", "replace")))
-        supplied = form.get("token") or token
+        pairs = parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
+        supplied = next((v for k, v in pairs if k == "token"), None) or token
         check_token(supplied)
-        values = {k: form.get(k, "") for k in _UI_SETTINGS}
+        values = {k: "" for k in _UI_SETTINGS}
+        # ALERT_RESULTS is a multi-select: repeated form fields, stored comma-joined.
+        values["ALERT_RESULTS"] = ",".join(v for k, v in pairs if k == "ALERT_RESULTS")
+        for k, v in pairs:
+            if k in _UI_SETTINGS and k != "ALERT_RESULTS":
+                values[k] = v
         machine_urls = {
-            k[len("murl:"):]: v.strip()
-            for k, v in form.items() if k.startswith("murl:")
+            k[len("murl:"):]: v.strip() for k, v in pairs if k.startswith("murl:")
         }
+        job_intervals = {}
+        job_units = {}
+        for k, v in pairs:
+            if k.startswith("jint:"):
+                _, machine, job = k.split(":", 2)
+                try:
+                    h = float(v)
+                    if h > 0:
+                        job_intervals[(machine, job)] = h
+                except ValueError:
+                    pass
+            elif k.startswith("jint_unit:"):
+                _, machine, job = k.split(":", 2)
+                if v in ("hours", "days", "weeks", "months"):
+                    job_units[(machine, job)] = v
+        # Combine value + unit for storage
+        stored = {}
+        for (machine, job), hours in job_intervals.items():
+            unit = job_units.get((machine, job), "hours")
+            stored[(machine, job)] = f"{hours}_{unit}"
         with lock:
             for key, value in values.items():
-                db.execute(
-                    "INSERT INTO settings (key, value) VALUES (?, ?)"
-                    " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (key, value),
-                )
+                if value:  # blank => no override, fall back to env/default
+                    db.execute(
+                        "INSERT INTO settings (key, value) VALUES (?, ?)"
+                        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (key, value),
+                    )
+                else:
+                    db.execute("DELETE FROM settings WHERE key = ?", (key,))
             for machine, url in machine_urls.items():
                 if url:
                     db.execute(
@@ -490,8 +646,14 @@ def create_app() -> FastAPI:
                     )
                 else:
                     db.execute("DELETE FROM machine_urls WHERE machine = ?", (machine,))
+            for (machine, job), val in stored.items():
+                db.execute(
+                    "INSERT INTO job_intervals (machine, job, hours) VALUES (?, ?, ?)"
+                    " ON CONFLICT(machine, job) DO UPDATE SET hours = excluded.hours",
+                    (machine, job, val),
+                )
             db.commit()
-        config.set_values(values)
+            config.load(dict(db.execute("SELECT key, value FROM settings").fetchall()))
         suffix = f"?token={quote(str(supplied))}" if supplied else ""
         return RedirectResponse(url=f"/settings{suffix}", status_code=303)
 
