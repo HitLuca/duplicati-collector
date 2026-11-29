@@ -1,6 +1,10 @@
 services:
   collector:
-    build: .
+    build:
+      context: .
+      args:
+        PUID: ${PUID:-1000}
+        PGID: ${PGID:-1000}
     ports:
       - "8210:8080"
     env_file:

@@ -8,7 +8,9 @@ RUN uv sync --frozen --no-dev
 
 COPY app ./app
 
-RUN useradd -m collector && mkdir /data && chown collector /data
+ARG PUID=1000
+ARG PGID=1000
+RUN groupadd -g ${PGID} collector && useradd -u ${PUID} -g collector -m collector && mkdir /data && chown collector:collector /data
 USER collector
 
 ENV DATA_DIR=/data PORT=8080
