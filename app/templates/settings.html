@@ -25,6 +25,23 @@
   {% endif %}
 
   <div class="card">
+    <div class="card-head"><h2>Machine URLs</h2></div>
+    <p class="muted small">"Open Duplicati" buttons on the dashboard use these. Blank = fallback to <code>DUPLICATI_URLS</code> env.</p>
+    {% if machines %}
+    <div class="form-grid">
+      {% for m in machines %}
+      <label class="field">
+        <span>{{ m.machine }}</span>
+        <input name="murl:{{ m.machine }}" value="{{ m.url or '' }}" placeholder="http://duplicati.lan:8200">
+      </label>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">No machines have reported yet.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
     <div class="card-head"><h2>Rules</h2></div>
     <div class="form-grid">
       <label class="field"><span>Notify on results</span>
