@@ -201,8 +201,8 @@ def test_alert_results_multiselect_roundtrip(tmp_path, monkeypatch):
 
     page = c.get("/settings?token=secret").text
     for r in ["Success", "Warning", "Fatal"]:
-        assert f'value="{r}" selected' in page
-    assert 'value="Error" selected' not in page
+        assert f'value="{r}" checked' in page
+    assert 'value="Error" checked' not in page
 
 
 def test_email_fires_only_on_selected_result(client, monkeypatch):
@@ -341,5 +341,67 @@ def test_per_job_stale_interval_overrides_global(tmp_path, monkeypatch):
         row_start = resp.text.rfind("<tr", 0, idx)
         row_end = resp.text.find("</tr>", idx) + 5
         row_html = resp.text[row_start:row_end]
-        is_stale = 'class="stale"' in row_html
+        is_stale = 'class="stale' in row_html
         assert is_stale == should_be_stale, f"{job}: expected stale={should_be_stale}, got {is_stale}"
+
+
+def test_report_notification_layout():
+    title, text, html = alerts.format_report({
+        "machine": "nas", "job": "photos", "result": "Error", "operation": "Backup",
+        "duration": "00:01:02.55", "uploaded": 1536, "message": None,
+        "details": "\n".join(f"<problem {i}>" for i in range(7)),
+    })
+    assert title == "❌ Duplicati Error: nas/photos"
+    assert "Duration: 00:01:02\nUploaded: 1.5 KB\n\nDetails:\n• <problem 0>" in text
+    assert "<problem 5>" not in text and "…and 2 more" in text
+    assert "&lt;problem 0&gt;" in html and "<problem 0>" not in html
+
+
+def test_digest_layout_puts_failures_first_and_escapes():
+    job = {"machine": "<m>", "last_time": 0, "runs": 1, "success": 1, "warning": 0, "error": 0,
+           "job": "ok", "last_result": "Success"}
+    bad = job | {"job": "bad", "success": 0, "error": 1, "last_result": "Error"}
+    text, html = alerts.format_digest({"generated_at": 0, "period_days": 7, "summary": [job, bad]})
+    assert text.index("<m>/bad") < text.index("<m>/ok")
+    assert "&lt;m&gt;" in html and "<m>" not in html
+
+
+def test_notify_sends_to_both_push_channels(monkeypatch):
+    sent = []
+    monkeypatch.setattr(alerts, "gotify", lambda *a, **k: sent.append("gotify") or True)
+    monkeypatch.setattr(alerts, "telegram", lambda text: sent.append("telegram") or True)
+    assert alerts.notify("title", "body") is True
+    assert sent == ["gotify", "telegram"]
+
+
+def test_blank_job_interval_clears_saved_value(client):
+    _post_json(client, "report_success.json")
+    key = "jint:nas:photos"
+    client.post("/settings", data={"token": "secret", key: "48"})
+    assert 'value="48"' in client.get("/settings?token=secret").text
+    client.post("/settings", data={"token": "secret", key: ""})
+    page = client.get("/settings?token=secret").text
+    field = page[page.index(f'name="{key}"'):]
+    assert 'value=""' in field[:field.index(">")]
+
+
+def test_flagged_job_explains_why(client, tmp_path):
+    import sqlite3
+    import time
+
+    _post_json(client, "report_success.json")
+    assert "Needs attention:" not in client.get("/").text
+
+    con = sqlite3.connect(tmp_path / "reports.db")
+    con.execute("UPDATE reports SET received_at = ?", (time.time() - 3 * 86400,))
+    con.commit()
+    page = client.get("/").text
+    assert "Last success was 3 days ago" in page and "every 24 hours (global limit)" in page
+    assert "/settings#job-intervals" in page
+
+    con.execute("UPDATE reports SET result = 'Warning'")
+    con.commit()
+    con.close()
+    page = client.get("/").text
+    assert "The latest report is Warning, not Success" in page
+    assert "/settings#job-intervals" not in page

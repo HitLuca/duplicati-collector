@@ -1,0 +1,6 @@
+{% macro problems(lines) %}
+<details class="problems">
+  <summary><span class="preview">{{ lines[0] }}</span><span class="toggle">{{ lines|length ~ ' messages' if lines|length > 1 else 'Details' }}</span></summary>
+  <ul>{% for line in lines %}<li>{{ line }}</li>{% endfor %}</ul>
+</details>
+{% endmacro %}

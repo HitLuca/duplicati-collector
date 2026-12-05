@@ -1,28 +1,33 @@
 {% extends "base.html" %}
 {% block title %}{{ machine }} / {{ job }}{% endblock %}
 {% block content %}
+{% from "_problems.html" import problems %}
 <a class="back" href="/">← Back to dashboard</a>
 <div class="page-head">
   <h1>{{ machine }} <span class="muted">/</span> {{ job }}</h1>
+  <p>Last 100 reports, newest first.</p>
 </div>
 <div class="card">
   <table>
     <thead>
-      <tr><th>When</th><th>Operation</th><th>Result</th><th>Duration</th><th>Uploaded</th><th>Examined</th><th>Message</th></tr>
+      <tr><th>When</th><th>Operation</th><th>Result</th><th>Duration</th><th>Uploaded</th><th>Examined</th></tr>
     </thead>
     <tbody>
       {% for received_at, operation, result, duration, uploaded, examined, message, details in rows %}
-      <tr>
+      {% set lines = problem_lines(details, message) %}
+      <tr class="{{ 'has-problems' if lines }}">
         <td><time>{{ (now - received_at)|ago }}</time></td>
         <td>{{ operation }}</td>
         <td><span class="badge {{ result or 'Unknown' }}">{{ result or 'Unknown' }}</span></td>
         <td>{{ duration|shortdur }}</td>
-        <td>{{ uploaded }}</td>
-        <td>{{ examined }}</td>
-        <td>{{ message }}{% if details %}<div class="muted small">{{ details }}</div>{% endif %}</td>
+        <td>{{ uploaded|size }}</td>
+        <td>{{ examined|size }}</td>
       </tr>
+      {% if lines %}
+      <tr class="problem-row"><td colspan="6">{{ problems(lines) }}</td></tr>
+      {% endif %}
       {% else %}
-      <tr><td colspan="7" class="muted">No reports for this job.</td></tr>
+      <tr><td colspan="6" class="muted">No reports for this job.</td></tr>
       {% endfor %}
     </tbody>
   </table>

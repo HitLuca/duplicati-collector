@@ -8,13 +8,18 @@ https://github.com/linuxserver/docker-plex
 [![CI](https://img.shields.io/github/actions/workflow/status/HitLuca/duplicati-collector/ci.yml?branch=main&style=for-the-badge&label=lint%20%26%20tests)](https://github.com/HitLuca/duplicati-collector/actions)
 [![GitHub Release](https://img.shields.io/github/v/release/HitLuca/duplicati-collector?style=for-the-badge)](https://github.com/HitLuca/duplicati-collector/releases)
 
-# [duplicati-collector](https://github.com/HitLuca/duplicati-collector)
+<img src="app/static/icon.svg" width="96" height="96" alt="duplicati-collector icon">
+
+# duplicati-collector
 
 Self-hosted receiver for [Duplicati](https://duplicati.com) HTTP reports — a single-container
 replacement for the hosted app.duplicati.com console. It collects the reports Duplicati already
 sends, stores them in SQLite, and shows a per-machine dashboard of backup jobs with live status,
 failure details, and result streaks. It alerts via Gotify, Telegram, and SMTP email when a backup
 fails or goes stale, and compiles a weekly digest (dashboard and/or email).
+
+This is an independent project, not affiliated with Duplicati Inc. The icon is adapted from
+[Duplicati's](https://github.com/duplicati/duplicati) ([MIT](app/static/icon.LICENSE.txt)).
 
 The UI is server-rendered and self-contained (no CDN), so it works fully offline on a LAN/NAS.
 
@@ -29,12 +34,15 @@ The UI is server-rendered and self-contained (no CDN), so it works fully offline
   Raw payloads are always stored.
 - **Dashboard** (`/`) — machines grouped with jobs, KPIs (machines, jobs, needs-attention, last
   seen), per-job result streak bars, version counts, uploaded/examined sizes, durations, and
-  failure details (errors, warnings, exception) inline.
+  failure details (errors, warnings, exception) as an expandable line under each job. Flagged jobs
+  say why they need attention and what clears the flag.
 - **Live status** — jobs currently running show as "Running" (live reports expire after 5 min).
 - **Job history** (`/job?machine=…&job=…`) — last 100 reports per job, with details.
 - **Alerts** — per-report alerts on configurable results (default `Error,Fatal`) plus a stale-job
   watcher that alerts once when a job stops reporting Success. Channels: **Gotify**, **Telegram**,
   **SMTP email**, each with an enable toggle and a "Send test" button on the Settings page.
+- **Readable notifications** — status icon in the title, one fact per line (operation, duration,
+  sizes, versions) and a bulleted list of up to 5 messages; email also gets an HTML version.
 - **Stale detection** — global `STALE_HOURS` grace period, overridable **per job** (hours, days,
   weeks, or months) so a biweekly job isn't judged by the daily default.
 - **Weekly digest** — `off` | `dashboard` | `dashboard+email`, on a chosen weekday after 06:00;
@@ -109,7 +117,7 @@ overrides env). A blank field there means "use the env value".
 | `REPORT_TOKEN` | *(unset)* | Shared secret. Must match `?token=…` in every Duplicati report URL and unlocks `/settings`. **If unset, ingestion is unauthenticated** — always set it and keep the service LAN-only. |
 | `DATA_DIR` | `./data` | Directory for `reports.db`. Use `/data` in the container. |
 | `ALERT_RESULTS` | `Error,Fatal` | Comma-separated parsed results that trigger a per-report alert (add `Success` to test every channel). |
-| `GOTIFY_URL` / `GOTIFY_TOKEN` / `GOTIFY_ENABLED` | *(blank)* | Gotify push. `GOTIFY_ENABLED=1` enables the channel even if URL/token are set. |
+| `GOTIFY_URL` / `GOTIFY_TOKEN` / `GOTIFY_ENABLED` | *(blank)* | Gotify push. The channel sends only when `GOTIFY_ENABLED=1`. |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` / `TELEGRAM_ENABLED` | *(blank)* | Telegram push (bot from @BotFather; chat id via `getUpdates`). `TELEGRAM_ENABLED=1` enables it. |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` / `SMTP_TO` / `SMTP_ENABLED` | *(blank)* | Email alerts + weekly digest. Port 587 with STARTTLS; for Gmail use an app password. `SMTP_ENABLED=1` enables it. |
 | `STALE_HOURS` | `24` | Global grace period: a job with no `Success` report within this window is "stale" (red on dashboard, 503 on `/health`, one alert). |

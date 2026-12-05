@@ -3,6 +3,7 @@
 {% block content %}
 <div class="page-head">
   <h1>Settings</h1>
+  <p>Machines, alert rules and notification channels.</p>
 </div>
 
 {% if not unlocked %}
@@ -16,9 +17,10 @@
 {% else %}
 <form method="post" action="/settings" class="settings-form">
   <input type="hidden" name="token" value="{{ token }}">
+  <button type="submit" hidden>Save</button>{# first submit button: Enter saves, not "Send test" #}
 
   {% if test_result %}
-  <div class="notice">
+  <div class="notice {{ 'ok' if test_result.endswith(':ok') else 'fail' }}">
     Test {{ test_result.split(':')[0] }}:
     {{ 'sent OK' if test_result.endswith(':ok') else 'FAILED — check container logs' }}
   </div>
@@ -44,14 +46,15 @@
   <div class="card">
     <div class="card-head"><h2>Rules</h2></div>
     <div class="form-grid">
-      <label class="field"><span>Notify on results</span>
-        <select name="ALERT_RESULTS" multiple size="4">
+      <fieldset class="field">
+        <legend>Notify on results</legend>
+        <div class="chips">
           {% for r in result_types %}
-          <option value="{{ r }}" {{ 'selected' if r in alert_results }}>{{ r }}</option>
+          <label class="chip"><input type="checkbox" name="ALERT_RESULTS" value="{{ r }}" {{ 'checked' if r in alert_results }}><span>{{ r }}</span></label>
           {% endfor %}
-        </select>
-        <small>Every backup whose result is selected fires a notification on each enabled channel below (Gotify, Telegram, email). Hold Ctrl/Cmd for several; include Success to test.</small>
-      </label>
+        </div>
+        <small>Every backup whose result is selected fires a notification on each enabled channel below (Gotify, Telegram, email). Include Success to test.</small>
+      </fieldset>
       <label class="field"><span>Stale after (hours)</span>
         <input name="STALE_HOURS" type="number" min="1" value="{{ values.STALE_HOURS }}" placeholder="24">
         <small>No Success report within this many hours ⇒ stale alert (fallback when per-job interval not set).</small>
@@ -59,19 +62,19 @@
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" id="job-intervals">
     <div class="card-head"><h2>Job intervals</h2></div>
     <p class="muted small">Override the global stale threshold per job. Blank = use global <code>Stale after</code> setting.</p>
     {% if machines %}
-    <div class="form-grid">
       {% for m in machines %}
       <div class="machine-group">
         <h3>{{ m.machine }}</h3>
+        <div class="form-grid">
         {% for r in m.rows %}
         {% set jkey = (m.machine, r.job) %}
         {% set jval = job_intervals_raw.get(jkey, '') %}
         {% set jnum_raw = jval.split('_')[0] if '_' in jval else jval %}
-        {% set jnum = jnum_raw|float|int if jnum_raw|float == jnum_raw|float|int else jnum_raw %}
+        {% set jnum = '' if not jnum_raw else (jnum_raw|float|int if jnum_raw|float == jnum_raw|float|int else jnum_raw) %}
         {% set junit = jval.split('_')[1] if '_' in jval else 'hours' %}
         <label class="field interval-field">
           <span>{{ r.job }}</span>
@@ -88,9 +91,9 @@
           <small>Expected time between backups</small>
         </label>
         {% endfor %}
+        </div>
       </div>
       {% endfor %}
-    </div>
     {% else %}
     <p class="muted">No jobs have reported yet.</p>
     {% endif %}
@@ -98,14 +101,14 @@
 
   <div class="card">
     <div class="card-head"><h2>Gotify</h2>
-      <button class="btn-test card-test" type="submit" formaction="/settings/test"
+      <label class="switch">
+        <input name="GOTIFY_ENABLED" type="checkbox" role="switch" value="1" {{ 'checked' if values.GOTIFY_ENABLED == '1' }}>
+        Enabled
+      </label>
+      <button class="btn-test" type="submit" formaction="/settings/test"
               formmethod="post" name="channel" value="gotify">Send test</button>
     </div>
     <div class="form-grid">
-      <label class="field"><span>Enabled</span>
-        <input name="GOTIFY_ENABLED" type="checkbox" value="1" {{ 'checked' if values.GOTIFY_ENABLED == '1' }}>
-        <small>Unchecked = disabled, even if URL/token are set.</small>
-      </label>
       <label class="field"><span>Server URL</span>
         <input name="GOTIFY_URL" value="{{ values.GOTIFY_URL }}" placeholder="http://gotify.lan:2346">
       </label>
@@ -117,14 +120,14 @@
 
   <div class="card">
     <div class="card-head"><h2>Telegram</h2>
-      <button class="btn-test card-test" type="submit" formaction="/settings/test"
+      <label class="switch">
+        <input name="TELEGRAM_ENABLED" type="checkbox" role="switch" value="1" {{ 'checked' if values.TELEGRAM_ENABLED == '1' }}>
+        Enabled
+      </label>
+      <button class="btn-test" type="submit" formaction="/settings/test"
               formmethod="post" name="channel" value="telegram">Send test</button>
     </div>
     <div class="form-grid">
-      <label class="field"><span>Enabled</span>
-        <input name="TELEGRAM_ENABLED" type="checkbox" value="1" {{ 'checked' if values.TELEGRAM_ENABLED == '1' }}>
-        <small>Unchecked = disabled, even if token/chat are set.</small>
-      </label>
       <label class="field"><span>Bot token</span>
         <input name="TELEGRAM_BOT_TOKEN" type="password" value="{{ values.TELEGRAM_BOT_TOKEN }}" placeholder="123456:ABC…">
       </label>
@@ -136,14 +139,14 @@
 
   <div class="card">
     <div class="card-head"><h2>Email (SMTP)</h2>
-      <button class="btn-test card-test" type="submit" formaction="/settings/test"
+      <label class="switch">
+        <input name="SMTP_ENABLED" type="checkbox" role="switch" value="1" {{ 'checked' if values.SMTP_ENABLED == '1' }}>
+        Enabled
+      </label>
+      <button class="btn-test" type="submit" formaction="/settings/test"
               formmethod="post" name="channel" value="smtp">Send test</button>
     </div>
     <div class="form-grid">
-      <label class="field"><span>Enabled</span>
-        <input name="SMTP_ENABLED" type="checkbox" value="1" {{ 'checked' if values.SMTP_ENABLED == '1' }}>
-        <small>Unchecked = disabled, even if all SMTP fields are set.</small>
-      </label>
       <label class="field"><span>Host</span><input name="SMTP_HOST" value="{{ values.SMTP_HOST }}"></label>
       <label class="field"><span>Port</span><input name="SMTP_PORT" type="number" value="{{ values.SMTP_PORT }}" placeholder="587"></label>
       <label class="field"><span>User</span><input name="SMTP_USER" value="{{ values.SMTP_USER }}"></label>

@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import alerts, config
-from .reports import parse_payload
+from .reports import human_size, parse_payload, problem_lines, short_duration
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -107,11 +107,6 @@ def _ago(seconds: float) -> str:
     return ", ".join(parts[:2]) + " ago"
 
 
-def _short_duration(value) -> str:
-    """Drop fractional seconds: "00:00:02.6966448" -> "00:00:02"."""
-    return re.sub(r"\.\d+$", "", value) if value else ""
-
-
 def create_app() -> FastAPI:
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -130,7 +125,12 @@ def create_app() -> FastAPI:
     live = {}  # (machine, job) -> (received_at, parsed fields)
     templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
     templates.env.filters["ago"] = _ago
-    templates.env.filters["shortdur"] = _short_duration
+    templates.env.filters["shortdur"] = short_duration
+    templates.env.filters["size"] = human_size
+    templates.env.globals["problem_lines"] = problem_lines
+    # Cache buster: browsers otherwise keep the previous release's stylesheet.
+    css = Path(__file__).parent / "static" / "app.css"
+    templates.env.globals["css_version"] = int(css.stat().st_mtime)
     app = FastAPI(title="duplicati-collector")
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 
@@ -192,15 +192,36 @@ def create_app() -> FastAPI:
                 hours = 24.0
         return time.time() - hours * 3600
 
-    def is_stale(row: tuple) -> bool:
-        """Check if a single latest_rows row is stale, using per-job interval if set."""
+    def job_limit(machine, job) -> tuple[float, str]:
+        """(hours allowed between successes, where that limit comes from)."""
+        hours = job_interval_map().get((machine, job))
+        if hours:
+            return hours, "per-job interval"
+        try:
+            return float(config.get("STALE_HOURS", "24") or "24"), "global limit"
+        except ValueError:
+            return 24.0, "global limit"
+
+    def attention_reason(row: tuple) -> str:
+        """Why a latest_rows row is flagged and what clears it; "" when it isn't."""
         machine, job, result, received_at = row[0], row[1], row[3], row[8]
         if result != "Success":
-            return True
-        intervals = job_interval_map()
-        key = (machine, job)
-        hours = intervals.get(key)
-        return received_at < stale_cutoff(hours)
+            return (
+                f"The latest report is {result or 'Unknown'}, not Success. Fix the cause"
+                " (see this job's messages or Duplicati's log); the next successful run clears this."
+            )
+        hours, source = job_limit(machine, job)
+        if received_at >= stale_cutoff(hours):
+            return ""
+        every = f"{hours / 24:g} days" if hours >= 48 and hours % 24 == 0 else f"{hours:g} hours"
+        return (
+            f"Last success was {_ago(time.time() - received_at)}, but one is expected every"
+            f" {every} ({source}). Check that Duplicati ran and can reach the collector."
+            " If this job runs less often, raise its interval."
+        )
+
+    def is_stale(row: tuple) -> bool:
+        return bool(attention_reason(row))
 
     def stale_jobs() -> list[tuple]:
         return [row for row in latest_rows() if is_stale(row)]
@@ -282,17 +303,20 @@ def create_app() -> FastAPI:
         streaks = streak_map()
         rows = []
         for machine, job, operation, result, duration, uploaded, examined, message, received_at, versions, details in latest_rows():
+            reason = attention_reason((machine, job, operation, result, duration, uploaded, examined, message, received_at, versions, details))
             rows.append({
                 "machine": machine or "?",
                 "job": job or "?",
                 "operation": operation or "",
                 "result": result or "Unknown",
-                "stale": is_stale((machine, job, operation, result, duration, uploaded, examined, message, received_at, versions, details)),
+                "stale": bool(reason),
+                "reason": reason,
                 "duration": duration,
                 "uploaded": uploaded,
                 "examined": examined,
                 "versions": versions or "",
                 "details": details or "",
+                "message": message or "",
                 "received_at": received_at,
                 "streak": streaks.get((machine, job), []),
                 "live": live_snapshot.get((machine, job)),
@@ -306,7 +330,7 @@ def create_app() -> FastAPI:
                     "machine": machine or "?", "job": job or "?",
                     "operation": fields["operation"] or "", "result": "Running", "stale": False,
                     "duration": "", "uploaded": "", "examined": "", "versions": "",
-                    "details": "",
+                    "details": "", "message": "",
                     "received_at": ts, "live": (ts, fields),
                     "streak": streaks.get((machine, job), []),
                 })
@@ -349,14 +373,10 @@ def create_app() -> FastAPI:
                 if key not in alerted:
                     alerted.add(key)
                     machine, job = row[0], row[1]
-                    intervals = job_interval_map()
-                    hours = intervals.get((machine, job))
-                    if hours:
-                        msg = f"no Success report within {hours}h (per-job interval)"
-                    else:
-                        hours = float(config.get("STALE_HOURS", "24") or "24")
-                        msg = f"no Success report within {hours}h"
-                    alerts.notify(f"Duplicati stale: {machine}/{job}", msg)
+                    hours, source = job_limit(machine, job)
+                    alerts.notify(*alerts.format_stale(
+                        machine, job, row[3], _ago(time.time() - row[8]), hours, source
+                    ))
             alerted.intersection_update(stale)
 
     threading.Thread(target=watch_stale, args=(set(),), daemon=True).start()
@@ -422,57 +442,13 @@ def create_app() -> FastAPI:
             "summary": summary,
         }
 
-    def _format_digest_text(digest: dict) -> str:
-        lines = [f"Duplicati weekly digest — {datetime.fromtimestamp(digest['generated_at']):%Y-%m-%d %H:%M}"]
-        lines.append(f"Period: last {digest['period_days']} days")
-        lines.append("")
-        for s in digest["summary"]:
-            last = datetime.fromtimestamp(s["last_time"]).strftime("%Y-%m-%d %H:%M")
-            lines.append(
-                f"{s['machine']}/{s['job']}: {s['runs']} runs "
-                f"({s['success']} ok, {s['warning']} warn, {s['error']} err) — "
-                f"last: {s['last_result']} at {last}"
-            )
-        return "\n".join(lines)
-
-    def _format_digest_html(digest: dict) -> str:
-        rows = []
-        for s in digest["summary"]:
-            last = datetime.fromtimestamp(s["last_time"]).strftime("%Y-%m-%d %H:%M")
-            rows.append(f"""
-                <tr>
-                    <td>{s['machine']}</td>
-                    <td>{s['job']}</td>
-                    <td>{s['runs']}</td>
-                    <td>{s['success']}</td>
-                    <td>{s['warning']}</td>
-                    <td>{s['error']}</td>
-                    <td><span class="badge {s['last_result']}">{s['last_result']}</span></td>
-                    <td>{last}</td>
-                </tr>
-            """)
-        return f"""
-        <html><body style="font-family: system-ui, sans-serif; margin: 2rem;">
-            <h2>Duplicati weekly digest</h2>
-            <p>Period: last {digest['period_days']} days</p>
-            <table style="border-collapse: collapse; width: 100%;">
-                <thead>
-                    <tr><th>Machine</th><th>Job</th><th>Runs</th><th>Success</th><th>Warning</th><th>Error</th><th>Last result</th><th>Last run</th></tr>
-                </thead>
-                <tbody>
-                    {''.join(rows)}
-                </tbody>
-            </table>
-        </body></html>
-        """
-
     def _send_digest(mode: str, force_email: bool = False) -> tuple[str, bool, bool]:
         digest = _build_digest(weeks_back=1)
-        text = _format_digest_text(digest)
+        text, html = alerts.format_digest(digest)
         push_ok = alerts.notify("Duplicati weekly digest", text)
         email = force_email or mode == "dashboard+email"
         smtp_ok = (
-            alerts.smtp_send("Duplicati weekly digest", text, _format_digest_html(digest))
+            alerts.smtp_send("Duplicati weekly digest", text, html)
             if email else False
         )
         return text, push_ok, smtp_ok
@@ -609,9 +585,12 @@ def create_app() -> FastAPI:
         }
         job_intervals = {}
         job_units = {}
+        cleared = []
         for k, v in pairs:
             if k.startswith("jint:"):
                 _, machine, job = k.split(":", 2)
+                if not v.strip():
+                    cleared.append((machine, job))
                 try:
                     h = float(v)
                     if h > 0:
@@ -646,6 +625,7 @@ def create_app() -> FastAPI:
                     )
                 else:
                     db.execute("DELETE FROM machine_urls WHERE machine = ?", (machine,))
+            db.executemany("DELETE FROM job_intervals WHERE machine = ? AND job = ?", cleared)
             for (machine, job), val in stored.items():
                 db.execute(
                     "INSERT INTO job_intervals (machine, job, hours) VALUES (?, ?, ?)"

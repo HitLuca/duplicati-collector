@@ -10,9 +10,12 @@ import logging
 import smtplib
 import ssl
 import urllib.request
+from datetime import datetime
 from email.message import EmailMessage
+from html import escape
 
 from . import config
+from .reports import human_size, problem_lines, short_duration
 
 log = logging.getLogger("duplicati-collector")
 
@@ -101,7 +104,9 @@ def telegram(text: str) -> bool:
 
 def notify(title: str, message: str, priority: int = 8) -> bool:
     """Send to every configured push channel (Gotify + Telegram); True if any worked."""
-    return gotify(title, message, priority) or telegram(f"{title}\n{message}")
+    g = gotify(title, message, priority)
+    t = telegram(f"{title}\n\n{message}")
+    return g or t
 
 
 def smtp_send(subject: str, body: str, html: str | None = None) -> bool:
@@ -129,6 +134,106 @@ def smtp_send(subject: str, body: str, html: str | None = None) -> bool:
         return False
 
 
+_ICONS = {"Success": "✅", "Warning": "⚠️", "Error": "❌", "Fatal": "🔥"}
+_MAX_PROBLEMS = 5
+
+
+def _icon(result) -> str:
+    return _ICONS.get(result, "ℹ️")
+
+
+def _html_page(title: str, content: str) -> str:
+    return (
+        '<html><body style="font-family: system-ui, sans-serif; color: #14161c;">'
+        f"<h2>{escape(title)}</h2>{content}</body></html>"
+    )
+
+
+def _html_table(rows: list[list], header: list[str] | None = None) -> str:
+    cell = 'style="padding: 4px 12px 4px 0; text-align: left; vertical-align: top;"'
+    head = "".join(f"<th {cell}>{escape(h)}</th>" for h in header or [])
+    body = "".join(
+        "<tr>" + "".join(f"<td {cell}>{escape(str(v))}</td>" for v in row) + "</tr>"
+        for row in rows
+    )
+    return f'<table style="border-collapse: collapse;"><tr>{head}</tr>{body}</table>'
+
+
+def format_report(fields: dict) -> tuple[str, str, str]:
+    """(title, plain text, HTML) for one backup report."""
+    result = fields.get("result")
+    machine, job = fields.get("machine"), fields.get("job")
+    title = f"{_icon(result)} Duplicati {result}: {machine}/{job}"
+    facts = [
+        (label, str(value))
+        for label, value in (
+            ("Operation", fields.get("operation")),
+            ("Duration", short_duration(fields.get("duration"))),
+            ("Uploaded", human_size(fields.get("uploaded"))),
+            ("Examined", human_size(fields.get("examined"))),
+            ("Versions", fields.get("versions")),
+        )
+        if value not in (None, "")
+    ]
+    problems = problem_lines(fields.get("details"), fields.get("message"))
+    hidden = len(problems) - _MAX_PROBLEMS
+    problems = [p if len(p) <= 300 else p[:299] + "…" for p in problems[:_MAX_PROBLEMS]]
+    if hidden > 0:
+        problems.append(f"…and {hidden} more (see the dashboard)")
+
+    blocks = []
+    if facts:
+        blocks.append("\n".join(f"{label}: {value}" for label, value in facts))
+    if problems:
+        blocks.append("Details:\n" + "\n".join(f"• {p}" for p in problems))
+    content = _html_table([list(f) for f in facts]) if facts else ""
+    if problems:
+        items = "".join(f"<li>{escape(p)}</li>" for p in problems)
+        content += f"<h3>Details</h3><ul>{items}</ul>"
+    return title, "\n\n".join(blocks), _html_page(title, content)
+
+
+def format_stale(machine, job, result, last_seen: str, hours: float, source: str) -> tuple[str, str]:
+    return (
+        f"⏰ Duplicati stale: {machine}/{job}",
+        (
+            f"Last report: {result or 'Unknown'}, {last_seen}\n"
+            f"Expected: a Success every {hours:g}h ({source})"
+        ),
+    )
+
+
+def format_digest(digest: dict) -> tuple[str, str]:
+    """(plain text, HTML) for the weekly digest, jobs with failures first."""
+    jobs = sorted(
+        digest["summary"],
+        key=lambda s: (-s["error"], -s["warning"], str(s["machine"]), str(s["job"])),
+    )
+    title = "Duplicati weekly digest"
+    period = (
+        f"Last {digest['period_days']} days, "
+        f"generated {datetime.fromtimestamp(digest['generated_at']):%Y-%m-%d %H:%M}"
+    )
+    blocks, rows = [period], []
+    for s in jobs:
+        last = f"{datetime.fromtimestamp(s['last_time']):%Y-%m-%d %H:%M}"
+        status = f"{_icon(s['last_result'])} {s['last_result']}"
+        blocks.append(
+            f"{_icon(s['last_result'])} {s['machine']}/{s['job']}: {s['last_result']}\n"
+            f"Runs: {s['runs']} (ok {s['success']}, warning {s['warning']}, error {s['error']})\n"
+            f"Last: {last}"
+        )
+        rows.append([s["machine"], s["job"], s["runs"], s["success"], s["warning"],
+                     s["error"], status, last])
+    if not jobs:
+        blocks.append("No reports received.")
+        content = "<p>No reports received.</p>"
+    else:
+        content = _html_table(rows, ["Machine", "Job", "Runs", "Success", "Warning", "Error",
+                                     "Last result", "Last run"])
+    return "\n\n".join(blocks), _html_page(title, f"<p>{escape(period)}</p>{content}")
+
+
 def alert_report(fields: dict) -> bool:
     """Fire on every backup whose result is in ALERT_RESULTS, on ALL channels
     (Gotify, Telegram, and SMTP email). Include Success in ALERT_RESULTS to
@@ -137,14 +242,10 @@ def alert_report(fields: dict) -> bool:
     if result not in _alert_results():
         return False
     machine, job = fields.get("machine"), fields.get("job")
-    title = f"Duplicati {result}: {machine}/{job}"
-    body = str(fields.get("message") or fields.get("operation") or "")[:500]
-    details = str(fields.get("details") or "").strip()
-    if details:
-        body = f"{body}\n{details}"[:600] if body else details[:600]
+    title, body, html = format_report(fields)
     g = gotify(title, body)
-    t = telegram(f"{title}\n{body}")
-    e = smtp_send(title, body)
+    t = telegram(f"{title}\n\n{body}")
+    e = smtp_send(title, body, html)
     if g or t or e:
         log.info("alert %s/%s (%s): gotify=%s telegram=%s smtp=%s", machine, job, result, g, t, e)
     else:
