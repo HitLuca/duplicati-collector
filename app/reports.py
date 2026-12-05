@@ -42,7 +42,7 @@ def _trim(text: str) -> str:
 
 
 def _details(obj: dict) -> str:
-    """Flatten what went wrong (LogLines, Data.Errors/Warnings, Exception) into one line."""
+    """What went wrong (LogLines, Data.Errors/Warnings, Exception), one problem per line."""
     parts = []
 
     def add(text) -> None:
@@ -68,7 +68,32 @@ def _details(obj: dict) -> str:
         exc = exc.get("Message") or exc.get("message")
     if exc:
         add(exc)
-    return "; ".join(parts)[:2000]
+    return "\n".join(parts)[:2000]
+
+
+def problem_lines(details, message) -> list[str]:
+    """The message (unless details already carry it) followed by each detail line."""
+    details, message = str(details or ""), str(message or "").strip()
+    if message and message not in details:
+        details = f"{message}\n{details}"
+    return [line.strip() for line in details.splitlines() if line.strip()]
+
+
+def human_size(value) -> str:
+    """"1536" -> "1.5 KB"; anything that isn't a byte count is returned as is."""
+    text = str(value if value is not None else "")
+    if not text.isdecimal():
+        return text
+    size, units = float(text), ["B", "KB", "MB", "GB", "TB", "PB"]
+    while size >= 1024 and len(units) > 1:
+        size /= 1024
+        units.pop(0)
+    return f"{size:.0f} B" if units[0] == "B" else f"{size:.1f} {units[0]}"
+
+
+def short_duration(value) -> str:
+    """Drop fractional seconds: "00:00:02.6966448" -> "00:00:02"."""
+    return re.sub(r"\.\d+$", "", str(value)) if value else ""
 
 
 def _pick(sources, name):

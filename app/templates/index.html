@@ -1,21 +1,29 @@
 {% extends "base.html" %}
 {% block title %}Backups{% endblock %}
 {% block content %}
+{% from "_problems.html" import problems %}
 <div class="page-head">
   <h1>Backups</h1>
+  <p>Latest report from every job, grouped by machine.</p>
 </div>
 
 <div class="kpis">
   <div class="kpi"><div class="k">Machines</div><div class="v">{{ kpi.machines }}</div></div>
   <div class="kpi"><div class="k">Jobs</div><div class="v">{{ kpi.jobs }}</div></div>
-  <div class="kpi"><div class="k">Needs attention</div><div class="v {{ 'danger-text' if kpi.attention else '' }}">{{ kpi.attention }}</div></div>
+  <div class="kpi {{ 'alert' if kpi.attention }}"><div class="k">Needs attention</div><div class="v">{{ kpi.attention }}</div></div>
   <div class="kpi"><div class="k">Last report</div><div class="v small-v">{{ kpi.last_seen }}</div></div>
 </div>
 
 {% for g in groups %}
 <section class="card" id="machine-{{ g.slug }}">
   <div class="card-head">
-    <h2>{{ g.machine }}</h2>
+    <span class="monogram" aria-hidden="true">{{ g.machine[:1] }}</span>
+    {% set bad = g.rows|selectattr('stale')|list|length %}
+    <div>
+      <h2>{{ g.machine }}</h2>
+      <div class="machine-meta">{{ g.rows|length }} job{{ 's' if g.rows|length != 1 }} ·
+        {% if bad %}<span class="bad">{{ bad }} need{{ 's' if bad == 1 }} attention</span>{% else %}all healthy{% endif %}</div>
+    </div>
     {% if g.url %}
     <a class="btn-open" href="{{ g.url }}" target="_blank" rel="noopener">Open Duplicati ↗</a>
     {% else %}
@@ -28,25 +36,34 @@
     </thead>
     <tbody>
       {% for row in g.rows %}
-      <tr class="{{ 'stale' if row.stale else '' }}">
+      {% set lines = problem_lines(row.details, row.message) %}
+      <tr class="{{ 'stale' if row.stale else '' }}{{ ' has-problems' if lines or row.reason }}">
         <td><a href="/job?machine={{ row.machine|urlencode }}&job={{ row.job|urlencode }}">{{ row.job }}</a></td>
         <td>
           <span class="badge {{ row.result }}">{{ row.result }}</span>
-          {% if row.details %}<div class="muted small">{{ row.details }}</div>{% endif %}
           {% if row.live %}<div class="live">live update {{ '%.0f'|format(now - row.live[0]) }}s ago</div>{% endif %}
         </td>
         <td>
-          <span class="streak">
-            {%- for s in row.streak %}<span class="seg {{ s }}"></span>{% endfor -%}
+          <span class="streak" role="img" aria-label="Recent results, oldest first: {{ row.streak|join(', ') }}">
+            {%- for s in row.streak %}<span class="seg {{ s }}" title="{{ s }}"></span>{% endfor -%}
             {%- if not row.streak %}<span class="muted small">—</span>{% endif -%}
           </span>
         </td>
         <td>{{ row.duration|shortdur }}</td>
         <td>{{ row.versions }}</td>
-        <td>{{ row.uploaded }}</td>
-        <td>{{ row.examined }}</td>
+        <td>{{ row.uploaded|size }}</td>
+        <td>{{ row.examined|size }}</td>
         <td><time datetime="{{ row.received_at }}">{{ (now - row.received_at)|ago }}</time></td>
       </tr>
+      {% if row.reason %}
+      <tr class="problem-row {{ 'stale has-problems' if lines else 'stale' }}"><td colspan="8">
+        <div class="reason"><strong>Needs attention:</strong> {{ row.reason }}
+          {% if row.result == 'Success' %}<a href="/settings#job-intervals">Job intervals →</a>{% endif %}</div>
+      </td></tr>
+      {% endif %}
+      {% if lines %}
+      <tr class="problem-row {{ 'stale' if row.stale else '' }}"><td colspan="8">{{ problems(lines) }}</td></tr>
+      {% endif %}
       {% endfor %}
     </tbody>
   </table>

@@ -3,11 +3,11 @@
 {% block content %}
 <div class="page-head">
   <h1>Weekly digest</h1>
+  <p>Last {{ digest.period_days }} days · generated {{ (now - digest.generated_at)|ago }}</p>
 </div>
 {% if disabled %}
 <div class="notice">Automatic sending is off (<code>WEEKLY_DIGEST=off</code>). This view still renders on demand; use <code>POST /digest/run</code> to send now.</div>
 {% endif %}
-<p class="muted">Period: last {{ digest.period_days }} days · Generated {{ (now - digest.generated_at)|ago }}</p>
 <div class="card">
   <table>
     <thead>
@@ -20,8 +20,8 @@
         <td>{{ s.job }}</td>
         <td>{{ s.runs }}</td>
         <td>{{ s.success }}</td>
-        <td>{{ s.warning }}</td>
-        <td>{{ s.error }}</td>
+        <td class="{{ 'count-warn' if s.warning }}">{{ s.warning }}</td>
+        <td class="{{ 'count-bad' if s.error }}">{{ s.error }}</td>
         <td><span class="badge {{ s.last_result }}">{{ s.last_result }}</span></td>
         <td><time datetime="{{ s.last_time }}">{{ (now - s.last_time)|ago }}</time></td>
       </tr>

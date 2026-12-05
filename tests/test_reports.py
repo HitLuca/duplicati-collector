@@ -62,7 +62,7 @@ def test_parse_error_details_from_data():
         "Exception": {"Message": "fatal crash"},
     }).encode()
     fields = parse_payload("application/json", body)
-    assert fields["details"] == "disk full; plain string error; file locked: /tmp/x; fatal crash"
+    assert fields["details"] == "disk full\nplain string error\nfile locked: /tmp/x\nfatal crash"
 
 
 def test_parse_garbage_never_raises():
