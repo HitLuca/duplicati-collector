@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Create account' if setup else 'Sign in' }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ 'Create your account' if setup else 'Sign in' }}</h1>
+  <p>{{ 'This first account manages the collector’s settings.' if setup
+        else 'Sign in to manage settings.' }}</p>
+</div>
+
+<div class="card narrow">
+  {% if error %}<div class="notice fail">{{ error }}</div>{% endif %}
+  <form method="post" action="/login" class="settings-form">
+    <label class="field"><span>Username</span>
+      <input name="username" autocomplete="username" autofocus required>
+    </label>
+    <label class="field"><span>Password</span>
+      <input name="password" type="password" required
+             autocomplete="{{ 'new-password' if setup else 'current-password' }}">
+    </label>
+    <div class="form-actions">
+      <button class="btn" type="submit">{{ 'Create account' if setup else 'Sign in' }}</button>
+    </div>
+  </form>
+</div>
+{% endblock %}

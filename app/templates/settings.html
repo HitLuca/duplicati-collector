@@ -1,22 +1,15 @@
 {% extends "base.html" %}
 {% block title %}Settings{% endblock %}
 {% block content %}
-<div class="page-head">
-  <h1>Settings</h1>
-  <p>Machines, alert rules and notification channels.</p>
+<div class="page-head with-action">
+  <div>
+    <h1>Settings</h1>
+    <p>Machines, alert rules and notification channels.</p>
+  </div>
+  <a class="btn-logout" href="/logout">Log out</a>
 </div>
 
-{% if not unlocked %}
-<div class="card narrow">
-  <p class="muted">Enter the collector's <code>REPORT_TOKEN</code> to manage alerting.</p>
-  <form method="post" action="/settings/unlock" class="unlock">
-    <input type="password" name="token" placeholder="REPORT_TOKEN" autofocus required>
-    <button class="btn" type="submit">Unlock</button>
-  </form>
-</div>
-{% else %}
 <form method="post" action="/settings" class="settings-form">
-  <input type="hidden" name="token" value="{{ token }}">
   <button type="submit" hidden>Save</button>{# first submit button: Enter saves, not "Send test" #}
 
   {% if test_result %}
@@ -184,10 +177,29 @@
     </div>
   </div>
 
+  <div class="card" id="password">
+    <div class="card-head"><h2>Password</h2></div>
+    {% if pw_message %}
+    <div class="notice {{ 'ok' if pw_ok else 'fail' }}">{{ pw_message }}</div>
+    {% endif %}
+    <div class="form-grid">
+      <label class="field"><span>Current password</span>
+        <input name="current_password" type="password" autocomplete="current-password">
+      </label>
+      <label class="field"><span>New password</span>
+        <input name="new_password" type="password" autocomplete="new-password">
+      </label>
+    </div>
+    <div class="form-actions">
+      <button class="btn-test" type="submit" formaction="/settings/password"
+              formmethod="post">Change password</button>
+      <span class="muted small">Changing it signs out every other device.</span>
+    </div>
+  </div>
+
   <div class="form-actions">
     <button class="btn" type="submit">Save settings</button>
     <span class="muted small">Saved values are stored in SQLite and override <code>.env</code>.</span>
   </div>
 </form>
-{% endif %}
 {% endblock %}

@@ -3,13 +3,14 @@
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
 import tomllib
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -17,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import alerts, config
+from .auth import hash_password, verify_password
 from .reports import human_size, parse_payload, problem_lines, short_duration
 
 logging.basicConfig(
@@ -25,6 +27,8 @@ logging.basicConfig(
 )
 
 LIVE_TTL_SECONDS = 300
+SESSION_COOKIE = "duplicati_session"
+SESSION_DAYS = 30
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS reports (
@@ -47,6 +51,15 @@ CREATE TABLE IF NOT EXISTS job_intervals (
     job TEXT NOT NULL,
     hours REAL NOT NULL,
     PRIMARY KEY (machine, job)
+);
+CREATE TABLE IF NOT EXISTS users (
+    username TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    expires REAL NOT NULL
 );
 """
 
@@ -153,6 +166,83 @@ def create_app() -> FastAPI:
     def check_token(token: str | None) -> None:
         if not token_valid(token):
             raise HTTPException(403, "bad token")
+
+    # UI account + session (settings are written without the report token)
+    def has_account() -> bool:
+        with lock:
+            return db.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
+
+    def session_user(request: Request) -> str | None:
+        token = request.cookies.get(SESSION_COOKIE)
+        if not token:
+            return None
+        with lock:
+            row = db.execute(
+                "SELECT username, expires FROM sessions WHERE token = ?", (token,)
+            ).fetchone()
+        return row[0] if row and row[1] > time.time() else None
+
+    def start_session(username: str, next_url: str = "/settings") -> RedirectResponse:
+        token = secrets.token_urlsafe(32)
+        with lock:
+            db.execute("DELETE FROM sessions WHERE expires < ?", (time.time(),))
+            db.execute(
+                "INSERT INTO sessions (token, username, expires) VALUES (?, ?, ?)",
+                (token, username, time.time() + SESSION_DAYS * 86400),
+            )
+            db.commit()
+        response = RedirectResponse(next_url, status_code=303)
+        response.set_cookie(
+            SESSION_COOKIE, token, max_age=SESSION_DAYS * 86400,
+            httponly=True, samesite="lax", path="/",
+        )
+        return response
+
+    def login_page(request: Request, error: str = "", status_code: int = 200):
+        return templates.TemplateResponse(request, "login.html", {
+            "setup": not has_account(), "error": error, "active": "",
+            "machines": machine_nav(), "healthy": jobs_healthy(),
+        }, status_code=status_code)
+
+    @app.get("/login", response_class=HTMLResponse)
+    async def login_view(request: Request):
+        if session_user(request):
+            return RedirectResponse("/settings", status_code=303)
+        return login_page(request)
+
+    @app.post("/login")
+    async def login(request: Request):
+        form = dict(parse_qsl((await request.body()).decode("utf-8", "replace")))
+        username = form.get("username", "").strip()
+        password = form.get("password", "")
+        if not has_account():
+            if not username or not password:
+                return login_page(request, "Pick a username and a password.", 400)
+            with lock:
+                db.execute(
+                    "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                    (username, hash_password(password)),
+                )
+                db.commit()
+            return start_session(username)
+        with lock:
+            row = db.execute(
+                "SELECT password_hash FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        if row and verify_password(password, row[0]):
+            return start_session(username)
+        return login_page(request, "Wrong username or password.", 401)
+
+    @app.get("/logout")
+    async def logout(request: Request):
+        token = request.cookies.get(SESSION_COOKIE)
+        if token:
+            with lock:
+                db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+                db.commit()
+        response = RedirectResponse("/login", status_code=303)
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return response
 
     def latest_rows() -> list[tuple]:
         with lock:
@@ -515,9 +605,8 @@ def create_app() -> FastAPI:
     def _base_ctx(active: str) -> dict:
         return {"active": active, "machines": machine_nav(), "healthy": jobs_healthy()}
 
-    def _settings_ctx(token: str | None, test_result: str = "",
+    def _settings_ctx(test_result: str = "",
                       values: dict | None = None, alert_source: str | None = None) -> dict:
-        unlocked = token_valid(token)
         # Use grouped machines (with job rows) like the dashboard for the backup frequency section
         groups = _group_by_machine(
             [{
@@ -527,46 +616,45 @@ def create_app() -> FastAPI:
             } for m, j, o, r, d, up, ex, msg, ts, v, det in latest_rows()],
             url_map()
         )
-        ctx = {"active": "settings", "machines": groups, "healthy": jobs_healthy()} | {
-            "unlocked": unlocked, "token": token or "", "now": time.time(),
-            "test_result": test_result,
+        if values is None:
+            values = {k: config.get(k) for k in _UI_SETTINGS}
+        if alert_source is None:
+            alert_source = config.get("ALERT_RESULTS", "Error,Fatal")
+        return {
+            "active": "settings", "machines": groups, "healthy": jobs_healthy(),
+            "now": time.time(), "test_result": test_result, "values": values,
+            "result_types": list(_RESULT_TYPES),
+            "alert_results": [r.strip() for r in alert_source.split(",") if r.strip()],
+            "job_intervals": job_interval_map(),         # parsed hours for stale logic
+            "job_intervals_raw": job_interval_raw_map(),  # raw strings for template
         }
-        if unlocked:
-            if values is None:
-                values = {k: config.get(k) for k in _UI_SETTINGS}
-            if alert_source is None:
-                alert_source = config.get("ALERT_RESULTS", "Error,Fatal")
-            ctx["values"] = values
-            ctx["result_types"] = list(_RESULT_TYPES)
-            ctx["alert_results"] = [r.strip() for r in alert_source.split(",") if r.strip()]
-            ctx["job_intervals"] = job_interval_map()         # parsed hours for stale logic
-            ctx["job_intervals_raw"] = job_interval_raw_map()  # raw strings for template
-        return ctx
+
+    def require_session(request: Request) -> RedirectResponse | None:
+        return None if session_user(request) else RedirectResponse("/login", status_code=303)
+
+    _PW_MESSAGES = {
+        "changed": ("Password updated. Other devices were signed out.", True),
+        "current": ("Current password is wrong; nothing changed.", False),
+        "empty": ("New password is empty; nothing changed.", False),
+    }
 
     @app.get("/settings", response_class=HTMLResponse)
-    async def settings_page(request: Request, token: str | None = Query(None),
-                            test: str = ""):
-        return templates.TemplateResponse(
-            request, "settings.html", _settings_ctx(token, test)
-        )
-
-    @app.post("/settings/unlock")
-    async def settings_unlock(request: Request, token: str | None = Query(None)):
-        """Validate the token, then go to the page. Never saves (so it can't wipe)."""
-        body = await request.body()
-        pairs = parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
-        supplied = next((v for k, v in pairs if k == "token"), None) or token
-        check_token(supplied)
-        return RedirectResponse(url=f"/settings?token={quote(str(supplied))}", status_code=303)
+    async def settings_page(request: Request, test: str = "", pw: str = ""):
+        if redirect := require_session(request):
+            return redirect
+        ctx = _settings_ctx(test_result=test)
+        if pw in _PW_MESSAGES:
+            ctx["pw_message"], ctx["pw_ok"] = _PW_MESSAGES[pw]
+        return templates.TemplateResponse(request, "settings.html", ctx)
 
     @app.post("/settings/test")
-    async def settings_test(request: Request, token: str | None = Query(None)):
+    async def settings_test(request: Request):
         """Send a test on one channel using the values currently in the form (even
         unsaved), then re-render the page with those values kept and the result."""
+        if redirect := require_session(request):
+            return redirect
         body = await request.body()
         pairs = parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
-        supplied = next((v for k, v in pairs if k == "token"), None) or token
-        check_token(supplied)
         channel = next((v for k, v in pairs if k == "channel"), "")
         posted = {k: "" for k in _UI_SETTINGS}
         posted["ALERT_RESULTS"] = ",".join(v for k, v in pairs if k == "ALERT_RESULTS")
@@ -588,15 +676,40 @@ def create_app() -> FastAPI:
         result = f"{channel}:{'ok' if ok else 'fail'}"
         return templates.TemplateResponse(
             request, "settings.html",
-            _settings_ctx(supplied, result, posted, posted.get("ALERT_RESULTS", "")),
+            _settings_ctx(result, posted, posted.get("ALERT_RESULTS", "")),
         )
 
+    @app.post("/settings/password")
+    async def settings_password(request: Request):
+        user = session_user(request)
+        if not user:
+            return RedirectResponse("/login", status_code=303)
+        body = await request.body()
+        form = dict(parse_qsl(body.decode("utf-8", "replace")))
+        current, new = form.get("current_password", ""), form.get("new_password", "")
+        with lock:
+            row = db.execute(
+                "SELECT password_hash FROM users WHERE username = ?", (user,)
+            ).fetchone()
+        if not row or not verify_password(current, row[0]):
+            return RedirectResponse("/settings?pw=current", status_code=303)
+        if not new:
+            return RedirectResponse("/settings?pw=empty", status_code=303)
+        with lock:
+            db.execute(
+                "UPDATE users SET password_hash = ? WHERE username = ?",
+                (hash_password(new), user),
+            )
+            db.execute("DELETE FROM sessions")  # sign every device out; re-issue this one
+            db.commit()
+        return start_session(user, "/settings?pw=changed")
+
     @app.post("/settings")
-    async def settings_save(request: Request, token: str | None = Query(None)):
+    async def settings_save(request: Request):
+        if redirect := require_session(request):
+            return redirect
         body = await request.body()
         pairs = parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
-        supplied = next((v for k, v in pairs if k == "token"), None) or token
-        check_token(supplied)
         values = {k: "" for k in _UI_SETTINGS}
         # ALERT_RESULTS is a multi-select: repeated form fields, stored comma-joined.
         values["ALERT_RESULTS"] = ",".join(v for k, v in pairs if k == "ALERT_RESULTS")
@@ -657,8 +770,7 @@ def create_app() -> FastAPI:
                 )
             db.commit()
             config.load(dict(db.execute("SELECT key, value FROM settings").fetchall()))
-        suffix = f"?token={quote(str(supplied))}" if supplied else ""
-        return RedirectResponse(url=f"/settings{suffix}", status_code=303)
+        return RedirectResponse(url="/settings", status_code=303)
 
     return app
 

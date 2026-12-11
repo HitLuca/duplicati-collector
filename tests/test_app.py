@@ -22,6 +22,13 @@ def client(tmp_path, monkeypatch):
     return TestClient(create_app())
 
 
+def _login(c, username="admin", password="hunter2"):
+    resp = c.post("/login", data={"username": username, "password": password},
+                  follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    return resp
+
+
 def test_app_version_env_overrides_pyproject(monkeypatch):
     from app.main import _app_version
 
@@ -164,37 +171,110 @@ def test_notify_falls_back_to_telegram(monkeypatch):
     assert sent[-1] == "<b>formatted</b>"
 
 
-def test_settings_requires_token_and_saves(tmp_path, monkeypatch):
+def test_settings_requires_login_and_saves(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     c = TestClient(create_app())
 
-    locked = c.get("/settings")
-    assert "Unlock" in locked.text and "GOTIFY_URL" not in locked.text
+    locked = c.get("/settings", follow_redirects=False)
+    assert locked.status_code == 303 and locked.headers["location"] == "/login"
+    assert "Create your account" in c.get("/login").text
+
+    _login(c)  # first visit creates the account
 
     resp = c.post("/settings", data={
-        "token": "secret",
         "GOTIFY_URL": "http://gotify.lan:2346",
         "TELEGRAM_BOT_TOKEN": "123:abc",
         "ALERT_RESULTS": "Error,Fatal",
     }, follow_redirects=False)
     assert resp.status_code == 303
 
-    page = c.get("/settings?token=secret")
+    # The session cookie alone is enough; no token in the URL.
+    page = c.get("/settings")
     assert "http://gotify.lan:2346" in page.text
     assert "123:abc" in page.text
+
+
+def test_password_change_signs_out_other_devices(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    c = TestClient(create_app())
+    _login(c)
+    other = TestClient(create_app())
+    _login(other)
+
+    resp = c.post("/settings/password",
+                  data={"current_password": "hunter2", "new_password": "newpass"},
+                  follow_redirects=False)
+    assert resp.status_code == 303
+    assert other.get("/settings", follow_redirects=False).status_code == 303
+    assert c.get("/settings").status_code == 200  # this device got a fresh session
+
+    c.get("/logout", follow_redirects=False)
+    old = c.post("/login", data={"username": "admin", "password": "hunter2"},
+                 follow_redirects=False)
+    assert old.status_code == 401
+    _login(c, password="newpass")
+
+
+def test_password_change_rejects_wrong_current(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    c = TestClient(create_app())
+    _login(c)
+
+    resp = c.post("/settings/password",
+                  data={"current_password": "nope", "new_password": "newpass"},
+                  follow_redirects=False)
+    assert resp.headers["location"] == "/settings?pw=current"
+    assert "Current password is wrong" in c.get("/settings?pw=current").text
+    _login(c, password="hunter2")  # unchanged
+
+
+def test_reset_password_script(tmp_path, monkeypatch):
+    from app.reset_password import main
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    c = TestClient(create_app())
+    _login(c)
+
+    main(["admin", "-p", "resetpw"])
+    assert c.get("/settings", follow_redirects=False).status_code == 303  # signed out
+    assert c.post("/login", data={"username": "admin", "password": "hunter2"},
+                  follow_redirects=False).status_code == 401
+    assert c.post("/login", data={"username": "admin", "password": "resetpw"},
+                  follow_redirects=False).status_code == 303
+
+
+def test_reset_password_script_without_account(tmp_path, monkeypatch):
+    from app.reset_password import main
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    with pytest.raises(SystemExit, match="No account yet"):
+        main(["admin", "-p", "resetpw"])
+
+
+def test_login_rejects_wrong_password(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    c = TestClient(create_app())
+    _login(c)
+    bad = c.post("/login", data={"username": "admin", "password": "nope"},
+                 follow_redirects=False)
+    assert bad.status_code == 401 and "Wrong username or password" in bad.text
+
+    c.get("/logout", follow_redirects=False)
+    assert c.get("/settings", follow_redirects=False).status_code == 303
 
 
 def test_machine_url_set_from_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     c = TestClient(create_app())
+    _login(c)
     _post_json(c, "report_success.json")
 
     dash = c.get("/").text
     assert "Set URL" in dash and "Open Duplicati" not in dash
 
-    resp = c.post("/settings", data={"token": "secret", "murl:nas": "http://nas.lan:8200"},
+    resp = c.post("/settings", data={"murl:nas": "http://nas.lan:8200"},
                   follow_redirects=False)
     assert resp.status_code == 303
 
@@ -206,15 +286,15 @@ def test_alert_results_multiselect_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     c = TestClient(create_app())
+    _login(c)
 
     resp = c.post("/settings", data={
-        "token": "secret",
         "ALERT_RESULTS": ["Success", "Warning", "Fatal"],
     }, follow_redirects=False)
     assert resp.status_code == 303
     assert alerts.config.get("ALERT_RESULTS") == "Success,Warning,Fatal"
 
-    page = c.get("/settings?token=secret").text
+    page = c.get("/settings").text
     for r in ["Success", "Warning", "Fatal"]:
         assert f'value="{r}" checked' in page
     assert 'value="Error" checked' not in page
@@ -236,9 +316,10 @@ def test_settings_test_button(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     c = TestClient(create_app())
+    _login(c)
     monkeypatch.setattr(alerts, "smtp_send", lambda *a, **k: True)
 
-    resp = c.post("/settings/test", data={"token": "secret", "channel": "smtp"},
+    resp = c.post("/settings/test", data={"channel": "smtp"},
                   follow_redirects=False)
     assert resp.status_code == 200
     assert "sent OK" in resp.text
@@ -248,27 +329,28 @@ def test_settings_test_uses_typed_values(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     c = TestClient(create_app())
+    _login(c)
     seen = {}
     monkeypatch.setattr(alerts, "telegram",
                         lambda text: seen.setdefault("token", alerts.config.get("TELEGRAM_BOT_TOKEN")) or True)
 
-    c.post("/settings/test", data={"token": "secret", "channel": "telegram",
+    c.post("/settings/test", data={"channel": "telegram",
                                    "TELEGRAM_BOT_TOKEN": "typed-not-saved"})
     assert seen["token"] == "typed-not-saved"          # tested the typed value
     assert not alerts.config.get("TELEGRAM_BOT_TOKEN")  # but it was not persisted
 
 
-def test_unlock_does_not_wipe_settings(tmp_path, monkeypatch):
+def test_login_does_not_wipe_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     c = TestClient(create_app())
-    c.post("/settings", data={"token": "secret", "GOTIFY_URL": "http://saved"},
-           follow_redirects=False)
+    _login(c)
+    c.post("/settings", data={"GOTIFY_URL": "http://saved"}, follow_redirects=False)
     assert alerts.config.get("GOTIFY_URL") == "http://saved"
 
-    c.post("/settings/unlock", data={"token": "secret"}, follow_redirects=False)
+    _login(c)  # signing in again must not touch saved settings
     assert alerts.config.get("GOTIFY_URL") == "http://saved"
-    assert 'value="http://saved"' in c.get("/settings?token=secret").text
+    assert 'value="http://saved"' in c.get("/settings").text
 
 
 def test_blank_setting_falls_back_to_env(tmp_path, monkeypatch):
@@ -277,11 +359,12 @@ def test_blank_setting_falls_back_to_env(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "env-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "env-chat")
     c = TestClient(create_app())
+    _login(c)
     # env values are shown in the form
-    assert 'value="env-token"' in c.get("/settings?token=secret").text
+    assert 'value="env-token"' in c.get("/settings").text
 
     # saving with the Telegram fields blank must not shadow .env
-    c.post("/settings", data={"token": "secret", "GOTIFY_URL": "http://g"},
+    c.post("/settings", data={"GOTIFY_URL": "http://g"},
            follow_redirects=False)
     assert alerts.config.get("TELEGRAM_BOT_TOKEN") == "env-token"
     assert alerts.config.get("TELEGRAM_CHAT_ID") == "env-chat"
@@ -327,10 +410,9 @@ def test_per_job_stale_interval_overrides_global(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     c = TestClient(create_app())
+    _login(c)
 
-    c.post("/settings/unlock", data={"token": "secret"}, follow_redirects=False)
     c.post("/settings", data={
-        "token": "secret",
         "STALE_HOURS": "12",           # global: 12h
         "jint:nas:daily": "24",        # daily job: 24h
         "jint:nas:biweekly": "336",    # biweekly: 336h
@@ -369,10 +451,9 @@ def test_stale_grace_period(tmp_path, monkeypatch):
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     monkeypatch.setenv("STALE_HOURS", "24")
     c = TestClient(create_app())
+    _login(c)
 
-    c.post("/settings/unlock", data={"token": "secret"}, follow_redirects=False)
     c.post("/settings", data={
-        "token": "secret",
         "jint:nas:hourly": "12",
         "jint:nas:hourly_late": "12",
         "jint:nas:daily": "24",
@@ -405,10 +486,9 @@ def test_grace_period_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     monkeypatch.setenv("STALE_HOURS", "24")
     c = TestClient(create_app())
+    _login(c)
 
-    c.post("/settings/unlock", data={"token": "secret"}, follow_redirects=False)
     c.post("/settings", data={
-        "token": "secret",
         "STALE_GRACE_HOURS": "2",
         "STALE_GRACE_MINUTES": "60",
         "jint:nas:daily": "24",
@@ -511,12 +591,13 @@ def test_notify_sends_to_both_push_channels(monkeypatch):
 
 
 def test_blank_job_interval_clears_saved_value(client):
+    _login(client)
     _post_json(client, "report_success.json")
     key = "jint:nas:photos"
-    client.post("/settings", data={"token": "secret", key: "48"})
-    assert 'value="48"' in client.get("/settings?token=secret").text
-    client.post("/settings", data={"token": "secret", key: ""})
-    page = client.get("/settings?token=secret").text
+    client.post("/settings", data={key: "48"})
+    assert 'value="48"' in client.get("/settings").text
+    client.post("/settings", data={key: ""})
+    page = client.get("/settings").text
     field = page[page.index(f'name="{key}"'):]
     assert 'value=""' in field[:field.index(">")]
 

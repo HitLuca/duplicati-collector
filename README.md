@@ -51,8 +51,9 @@ The UI is server-rendered and self-contained (no CDN), so it works fully offline
   also viewable anytime at `/digest` and triggerable manually via `POST /digest/run?token=…`.
 - **Health endpoint** — `GET /health` returns `200 {"status":"ok"}` or `503 {"status":"stale"}`,
   ready for Uptime Kuma / healthchecks.io.
-- **Settings UI** (`/settings`, unlocked with the report token) — alert channels, results,
-  stale thresholds, digest schedule, per-job backup frequency, and per-machine "Open Duplicati" URLs.
+- **Settings UI** (`/settings`, sign in with the account created on first visit) — alert channels, results,
+  stale thresholds, digest schedule, per-job backup frequency, per-machine "Open Duplicati" URLs,
+  and password change (which signs out every other device).
   Saved in SQLite; a **blank field falls back to the `.env` value**.
 
 ## Supported Architectures
@@ -130,7 +131,7 @@ overrides env). A blank field there means "use the env value".
 
 | Variable | Default | Function |
 | -------- | ------- | -------- |
-| `REPORT_TOKEN` | *(unset)* | Shared secret. Must match `?token=…` in every Duplicati report URL and unlocks `/settings`. **If unset, ingestion is unauthenticated** — always set it and keep the service LAN-only. |
+| `REPORT_TOKEN` | *(unset)* | Shared secret. Must match `?token=…` in every Duplicati report URL. **If unset, ingestion is unauthenticated** — always set it and keep the service LAN-only. |
 | `DATA_DIR` | `./data` | Directory for `reports.db`. Use `/data` in the container. |
 | `ALERT_RESULTS` | `Error,Fatal` | Comma-separated parsed results that trigger a per-report alert (add `Success` to test every channel). |
 | `GOTIFY_URL` / `GOTIFY_TOKEN` / `GOTIFY_ENABLED` | *(blank)* | Gotify push. The channel sends only when `GOTIFY_ENABLED=1`. |
@@ -177,15 +178,20 @@ Advanced options on the job: `--send-http-url`, `--send-http-form-urls`, `--send
 | `/` | Dashboard: machines → jobs, KPIs, streaks, live status, failure details, "Open Duplicati" links. |
 | `/job?machine=X&job=Y` | Last 100 reports for one job, with full details. |
 | `/digest` | Last 7 days, summarized per machine/job (success/warning/error counts). |
-| `/settings?token=…` | Alert channels + test buttons, alert results, stale hours, digest schedule, per-job backup frequency (with unit selector), machine Duplicati URLs. |
+| `/settings` | Alert channels + test buttons, alert results, stale hours, digest schedule, per-job backup frequency (with unit selector), machine Duplicati URLs. Requires sign-in. |
+| `/login` | Sign in; the first visit creates the account. **Claim it yourself right after installing** — anyone who reaches the port first can. |
 | `/health` | `200 ok` / `503 stale` JSON — wire to Uptime Kuma or healthchecks.io. |
 
 Security notes:
 
-- `/report`, `/live`, `/digest/run` and `/settings` writes require `?token=` == `REPORT_TOKEN`.
+- `/report`, `/live` and `/digest/run` require `?token=` == `REPORT_TOKEN`; `/settings` requires a
+  signed-in account (session cookie).
 - The read pages (`/`, `/job`, `/digest`, `/health`) are unauthenticated — **keep the container
   LAN-only** (don't publish the port).
 - If `REPORT_TOKEN` is unset, ingestion is open to anyone who can reach the port.
+- Forgot the settings password? Run
+  `docker compose exec collector python -m app.reset_password [username]` (prompts for the new
+  password, signs out all sessions). Locally: `uv run python -m app.reset_password`.
 
 ## Updating
 

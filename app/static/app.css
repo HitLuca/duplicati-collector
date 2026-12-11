@@ -84,6 +84,12 @@ code {
 /* Main */
 .main { flex: 1; min-width: 0; max-width: 1320px; margin: 0 auto; padding: 2rem 2.25rem 3rem; }
 .page-head { margin-bottom: 1.5rem; }
+.page-head.with-action { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
+.btn-logout {
+  font-size: .8rem; font-weight: 600; padding: .45rem .9rem; border-radius: 10px;
+  background: var(--accent-weak); color: var(--accent-strong); white-space: nowrap;
+}
+.btn-logout:hover { background: var(--accent-strong); color: #fff; text-decoration: none; }
 h1 { font-size: 1.75rem; margin: 0; letter-spacing: -.03em; line-height: 1.2; }
 .page-head p { margin: .3rem 0 0; color: var(--muted); font-size: .9rem; }
 
