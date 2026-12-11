@@ -56,6 +56,22 @@ The UI is server-rendered and self-contained (no CDN), so it works fully offline
   and password change (which signs out every other device).
   Saved in SQLite; a **blank field falls back to the `.env` value**.
 
+## Screenshots
+
+The dashboard groups every job under its machine, with result streaks and the reason a job needs
+attention:
+
+![Dashboard](docs/screenshots/dashboard.png)
+
+| Job history | Weekly digest |
+| --- | --- |
+| ![Job history](docs/screenshots/history.png) | ![Weekly digest](docs/screenshots/digest.png) |
+
+Settings covers alert rules, per-job backup frequency, notification channels and the account
+(password change signs out every other device):
+
+<img src="docs/screenshots/settings.png" width="640" alt="Settings">
+
 ## Supported Architectures
 
 Built for `linux/amd64` and `linux/arm64` (via QEMU in CI), so it runs on x86 NAS boxes and

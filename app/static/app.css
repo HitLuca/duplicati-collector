@@ -41,9 +41,11 @@ code {
   width: 248px; flex: 0 0 248px;
   background: linear-gradient(180deg, var(--accent-strong), var(--navy) 55%);
   color: #fff;
+}
+.sidebar-inner {
+  position: sticky; top: 0; height: 100vh;
   padding: 1.25rem .85rem;
   display: flex; flex-direction: column;
-  position: sticky; top: 0; height: 100vh;
 }
 .brand { display: flex; align-items: center; gap: .75rem; padding: 0 .4rem 1.5rem; }
 .brand img { flex: 0 0 auto; padding: 5px; background: #fff; border-radius: 12px; }
@@ -291,7 +293,8 @@ tr.has-problems td { border-bottom: none; }
 
 @media (max-width: 780px) {
   .layout { flex-direction: column; }
-  .sidebar { width: auto; flex: none; height: auto; position: static; padding: 1rem .75rem; }
+  .sidebar { width: auto; flex: none; }
+  .sidebar-inner { position: static; height: auto; padding: 1rem .75rem; }
   .brand { padding-bottom: .9rem; }
   .nav { flex-direction: row; flex-wrap: wrap; }
   .nav a { gap: .4rem; padding: .5rem .55rem; font-size: .82rem; }
