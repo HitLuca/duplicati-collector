@@ -43,14 +43,16 @@ The UI is server-rendered and self-contained (no CDN), so it works fully offline
   **SMTP email**, each with an enable toggle and a "Send test" button on the Settings page.
 - **Readable notifications** — status icon in the title, one fact per line (operation, duration,
   sizes, versions) and a bulleted list of up to 5 messages; email also gets an HTML version.
-- **Stale detection** — global `STALE_HOURS` grace period, overridable **per job** (hours, days,
-  weeks, or months) so a biweekly job isn't judged by the daily default.
+- **Stale detection** — global `STALE_HOURS` limit, overridable by a per-job **backup frequency**
+  (hours, days, weeks, or months) so a biweekly job isn't judged by the daily default. A report
+  that arrives slightly late is fine: alerts wait a configurable grace period (default 1 hour,
+  or 15 minutes when the frequency is under a day).
 - **Weekly digest** — `off` | `dashboard` | `dashboard+email`, on a chosen weekday after 06:00;
   also viewable anytime at `/digest` and triggerable manually via `POST /digest/run?token=…`.
 - **Health endpoint** — `GET /health` returns `200 {"status":"ok"}` or `503 {"status":"stale"}`,
   ready for Uptime Kuma / healthchecks.io.
 - **Settings UI** (`/settings`, unlocked with the report token) — alert channels, results,
-  stale thresholds, digest schedule, per-job intervals, and per-machine "Open Duplicati" URLs.
+  stale thresholds, digest schedule, per-job backup frequency, and per-machine "Open Duplicati" URLs.
   Saved in SQLite; a **blank field falls back to the `.env` value**.
 
 ## Supported Architectures
@@ -105,6 +107,20 @@ docker run -d \
   hitluca94/duplicati-collector:latest
 ```
 
+### Without Docker
+
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+
+```bash
+uv sync
+cp .env.example .env   # then edit: set REPORT_TOKEN at minimum
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8210 --env-file .env
+```
+
+The database goes to `DATA_DIR` (`./data` by default) and the dashboard is at
+`http://<host>:8210/`. Without `--env-file`, export the variables yourself — uvicorn from
+`uv run` does not read `.env` automatically.
+
 ## Parameters
 
 ### Environment variables
@@ -120,8 +136,10 @@ overrides env). A blank field there means "use the env value".
 | `GOTIFY_URL` / `GOTIFY_TOKEN` / `GOTIFY_ENABLED` | *(blank)* | Gotify push. The channel sends only when `GOTIFY_ENABLED=1`. |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` / `TELEGRAM_ENABLED` | *(blank)* | Telegram push (bot from @BotFather; chat id via `getUpdates`). `TELEGRAM_ENABLED=1` enables it. |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` / `SMTP_TO` / `SMTP_ENABLED` | *(blank)* | Email alerts + weekly digest. Port 587 with STARTTLS; for Gmail use an app password. `SMTP_ENABLED=1` enables it. |
-| `STALE_HOURS` | `24` | Global grace period: a job with no `Success` report within this window is "stale" (red on dashboard, 503 on `/health`, one alert). |
+| `STALE_HOURS` | `24` | Global limit: a job with no `Success` report within this window plus grace is "stale" (red on dashboard, 503 on `/health`, one alert). Overridden by a per-job backup frequency. |
 | `STALE_CHECK_SECONDS` | `300` | How often the stale watcher runs. |
+| `STALE_GRACE_MINUTES` | `15` | Slack after the limit when the job's frequency is under 24 hours. |
+| `STALE_GRACE_HOURS` | `1` | Slack after the limit when the job's frequency is 24 hours or more. |
 | `WEEKLY_DIGEST` | `off` | `off` \| `dashboard` \| `dashboard+email`. |
 | `WEEKLY_DIGEST_DAY` | `0` | Weekday the digest is sent (after 06:00); `0`=Mon … `6`=Sun. |
 | `DUPLICATI_URLS` | *(blank)* | Default "Open Duplicati" links: `machine=url,machine=url`. Per-machine URLs set in the UI override this. Keys must match the machine name Duplicati reports. |
@@ -131,7 +149,7 @@ overrides env). A blank field there means "use the env value".
 
 | Volume | Function |
 | ------ | -------- |
-| `/data` | SQLite database (`reports.db`), UI-saved settings, machine URLs, per-job intervals. **Back this up / keep it persistent.** |
+| `/data` | SQLite database (`reports.db`), UI-saved settings, machine URLs, per-job backup frequency. **Back this up / keep it persistent.** |
 
 ## Duplicati setup
 
@@ -159,7 +177,7 @@ Advanced options on the job: `--send-http-url`, `--send-http-form-urls`, `--send
 | `/` | Dashboard: machines → jobs, KPIs, streaks, live status, failure details, "Open Duplicati" links. |
 | `/job?machine=X&job=Y` | Last 100 reports for one job, with full details. |
 | `/digest` | Last 7 days, summarized per machine/job (success/warning/error counts). |
-| `/settings?token=…` | Alert channels + test buttons, alert results, stale hours, digest schedule, per-job expected intervals (with unit selector), machine Duplicati URLs. |
+| `/settings?token=…` | Alert channels + test buttons, alert results, stale hours, digest schedule, per-job backup frequency (with unit selector), machine Duplicati URLs. |
 | `/health` | `200 ok` / `503 stale` JSON — wire to Uptime Kuma or healthchecks.io. |
 
 Security notes:

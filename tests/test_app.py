@@ -9,12 +9,24 @@ from app.main import create_app
 FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures"
 
 
+def _row_html(page: str, job: str) -> str:
+    idx = page.index(f'<td><a href="/job?machine=nas&job={job}">')
+    return page[page.rfind("<tr", 0, idx):page.find("</tr>", idx) + 5]
+
+
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("REPORT_TOKEN", "secret")
     monkeypatch.setenv("STALE_HOURS", "24")
     return TestClient(create_app())
+
+
+def test_app_version_env_overrides_pyproject(monkeypatch):
+    from app.main import _app_version
+
+    monkeypatch.setenv("APP_VERSION", "9.9.9")
+    assert _app_version() == "9.9.9"
 
 
 def test_report_requires_token(client):
@@ -144,9 +156,12 @@ def test_digest_run_forces_send(client, monkeypatch):
 def test_notify_falls_back_to_telegram(monkeypatch):
     sent = []
     monkeypatch.setattr(alerts, "gotify", lambda *a, **k: False)
-    monkeypatch.setattr(alerts, "telegram", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(alerts, "telegram",
+                        lambda text, parse_mode=None: sent.append(text) or True)
     assert alerts.notify("title", "body") is True
     assert sent and "title" in sent[0]
+    assert alerts.notify("title", "plain", html="<b>formatted</b>") is True
+    assert sent[-1] == "<b>formatted</b>"
 
 
 def test_settings_requires_token_and_saves(tmp_path, monkeypatch):
@@ -345,6 +360,78 @@ def test_per_job_stale_interval_overrides_global(tmp_path, monkeypatch):
         assert is_stale == should_be_stale, f"{job}: expected stale={should_be_stale}, got {is_stale}"
 
 
+def test_stale_grace_period(tmp_path, monkeypatch):
+    """A report slightly late is not stale: grace is 15m, or 1h at a day or more."""
+    import sqlite3
+    import time
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_TOKEN", "secret")
+    monkeypatch.setenv("STALE_HOURS", "24")
+    c = TestClient(create_app())
+
+    c.post("/settings/unlock", data={"token": "secret"}, follow_redirects=False)
+    c.post("/settings", data={
+        "token": "secret",
+        "jint:nas:hourly": "12",
+        "jint:nas:hourly_late": "12",
+        "jint:nas:daily": "24",
+        "jint:nas:daily_late": "24",
+    }, follow_redirects=False)
+
+    con = sqlite3.connect(tmp_path / "reports.db")
+    now = time.time()
+    for job, age_hours in [
+        ("hourly", 12.2), ("hourly_late", 12.4),   # 12h limit: 15m grace
+        ("daily", 24.5), ("daily_late", 25.2),     # 24h limit: 1h grace
+    ]:
+        con.execute("INSERT INTO reports (received_at, machine, job, result, raw) VALUES (?,?,?,?,?)",
+                    (now - age_hours*3600, "nas", job, "Success", "{}"))
+    con.commit()
+    con.close()
+
+    resp = c.get("/")
+    for job, should_be_stale in [("hourly", False), ("hourly_late", True),
+                                 ("daily", False), ("daily_late", True)]:
+        assert ('class="stale' in _row_html(resp.text, job)) == should_be_stale, job
+
+
+def test_grace_period_settings(tmp_path, monkeypatch):
+    """The grace values saved on the Settings page widen the stale cutoff."""
+    import sqlite3
+    import time
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_TOKEN", "secret")
+    monkeypatch.setenv("STALE_HOURS", "24")
+    c = TestClient(create_app())
+
+    c.post("/settings/unlock", data={"token": "secret"}, follow_redirects=False)
+    c.post("/settings", data={
+        "token": "secret",
+        "STALE_GRACE_HOURS": "2",
+        "STALE_GRACE_MINUTES": "60",
+        "jint:nas:daily": "24",
+        "jint:nas:daily_late": "24",
+        "jint:nas:hourly": "12",
+    }, follow_redirects=False)
+
+    con = sqlite3.connect(tmp_path / "reports.db")
+    now = time.time()
+    for job, age_hours in [
+        ("daily", 25.5), ("daily_late", 26.5),   # 24h limit + 2h grace
+        ("hourly", 12.5),                        # 12h limit + 60m grace
+    ]:
+        con.execute("INSERT INTO reports (received_at, machine, job, result, raw) VALUES (?,?,?,?,?)",
+                    (now - age_hours*3600, "nas", job, "Success", "{}"))
+    con.commit()
+    con.close()
+
+    resp = c.get("/")
+    for job, should_be_stale in [("daily", False), ("daily_late", True), ("hourly", False)]:
+        assert ('class="stale' in _row_html(resp.text, job)) == should_be_stale, job
+
+
 def test_report_notification_layout():
     title, text, html = alerts.format_report({
         "machine": "nas", "job": "photos", "result": "Error", "operation": "Backup",
@@ -355,6 +442,7 @@ def test_report_notification_layout():
     assert "Duration: 00:01:02\nUploaded: 1.5 KB\n\nDetails:\n• <problem 0>" in text
     assert "<problem 5>" not in text and "…and 2 more" in text
     assert "&lt;problem 0&gt;" in html and "<problem 0>" not in html
+    assert "cid:logo" in html
 
 
 def test_digest_layout_puts_failures_first_and_escapes():
@@ -366,10 +454,58 @@ def test_digest_layout_puts_failures_first_and_escapes():
     assert "&lt;m&gt;" in html and "<m>" not in html
 
 
+def test_telegram_report_and_digest_are_html_and_escaped():
+    text = alerts.format_report_telegram({
+        "machine": "<m>", "job": "photos", "result": "Error", "operation": "Backup",
+        "duration": "00:01:02", "details": "<problem>",
+    })
+    assert text.startswith("❌ <b>Duplicati Error: &lt;m&gt;/photos</b>")
+    assert "Operation: <b>Backup</b>" in text and "• &lt;problem&gt;" in text
+    assert "<m>" not in text and "<problem>" not in text
+
+    summary = [{"machine": "nas", "job": f"job{i}", "runs": 1, "success": 1, "warning": 0,
+                "error": 1 if i == 0 else 0, "last_result": "Error" if i == 0 else "Success",
+                "last_time": 0} for i in range(100)]
+    text = alerts.format_digest_telegram(
+        {"generated_at": 0, "period_days": 7, "summary": summary})
+    assert len(text) <= 4096 and "job0" in text and text.endswith("…")
+
+
+def test_smtp_embeds_logo_inline(monkeypatch):
+    sent = {}
+
+    class FakeSMTP:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def starttls(self, **k):
+            pass
+
+        def send_message(self, msg):
+            sent["msg"] = msg
+
+    monkeypatch.setenv("SMTP_HOST", "mail.example")
+    monkeypatch.setenv("SMTP_FROM", "a@example")
+    monkeypatch.setenv("SMTP_TO", "b@example")
+    monkeypatch.setattr(alerts, "_channel_enabled", lambda name: True)
+    monkeypatch.setattr(alerts.smtplib, "SMTP", FakeSMTP)
+
+    assert alerts.smtp_send("subject", "body", "<p><img src='cid:logo'></p>") is True
+    images = [p for p in sent["msg"].walk() if p.get_content_type() == "image/png"]
+    assert images and images[0]["Content-ID"] == "<logo>"
+
+
 def test_notify_sends_to_both_push_channels(monkeypatch):
     sent = []
     monkeypatch.setattr(alerts, "gotify", lambda *a, **k: sent.append("gotify") or True)
-    monkeypatch.setattr(alerts, "telegram", lambda text: sent.append("telegram") or True)
+    monkeypatch.setattr(alerts, "telegram",
+                        lambda text, parse_mode=None: sent.append("telegram") or True)
     assert alerts.notify("title", "body") is True
     assert sent == ["gotify", "telegram"]
 
@@ -396,12 +532,13 @@ def test_flagged_job_explains_why(client, tmp_path):
     con.execute("UPDATE reports SET received_at = ?", (time.time() - 3 * 86400,))
     con.commit()
     page = client.get("/").text
-    assert "Last success was 3 days ago" in page and "every 24 hours (global limit)" in page
-    assert "/settings#job-intervals" in page
+    assert "Last success was 3 days ago" in page
+    assert "every 24 hours (global limit, +1 hour grace)" in page
+    assert "/settings#backup-frequency" in page
 
     con.execute("UPDATE reports SET result = 'Warning'")
     con.commit()
     con.close()
     page = client.get("/").text
     assert "The latest report is Warning, not Success" in page
-    assert "/settings#job-intervals" not in page
+    assert "/settings#backup-frequency" not in page

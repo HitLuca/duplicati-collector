@@ -57,14 +57,22 @@
       </fieldset>
       <label class="field"><span>Stale after (hours)</span>
         <input name="STALE_HOURS" type="number" min="1" value="{{ values.STALE_HOURS }}" placeholder="24">
-        <small>No Success report within this many hours ⇒ stale alert (fallback when per-job interval not set).</small>
+        <small>No Success within this + grace ⇒ stale alert (fallback when a job has no backup frequency).</small>
+      </label>
+      <label class="field"><span>Grace under a day (minutes)</span>
+        <input name="STALE_GRACE_MINUTES" type="number" min="0" step="5" value="{{ values.STALE_GRACE_MINUTES }}" placeholder="15">
+        <small>Extra time before a job with a frequency under 24 hours is stale.</small>
+      </label>
+      <label class="field"><span>Grace from a day up (hours)</span>
+        <input name="STALE_GRACE_HOURS" type="number" min="0" step="0.25" value="{{ values.STALE_GRACE_HOURS }}" placeholder="1">
+        <small>Extra time before a slower job is stale.</small>
       </label>
     </div>
   </div>
 
-  <div class="card" id="job-intervals">
-    <div class="card-head"><h2>Job intervals</h2></div>
-    <p class="muted small">Override the global stale threshold per job. Blank = use global <code>Stale after</code> setting.</p>
+  <div class="card" id="backup-frequency">
+    <div class="card-head"><h2>Backup frequency</h2></div>
+    <p class="muted small">How often each job runs. Alerts fire after this plus the grace period set under Rules. Blank = use the global <code>Stale after</code> limit.</p>
     {% if machines %}
       {% for m in machines %}
       <div class="machine-group">
@@ -88,7 +96,7 @@
               <option value="months" {{ 'selected' if junit == 'months' }}>Months</option>
             </select>
           </div>
-          <small>Expected time between backups</small>
+          <small>How often this job runs</small>
         </label>
         {% endfor %}
         </div>

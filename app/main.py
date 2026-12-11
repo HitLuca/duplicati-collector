@@ -6,6 +6,7 @@ import re
 import sqlite3
 import threading
 import time
+import tomllib
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, quote
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS job_intervals (
 
 # Env names that can be set from the Settings page (saved to SQLite, override env).
 _UI_SETTINGS = (
-    "ALERT_RESULTS", "STALE_HOURS",
+    "ALERT_RESULTS", "STALE_HOURS", "STALE_GRACE_MINUTES", "STALE_GRACE_HOURS",
     "GOTIFY_URL", "GOTIFY_TOKEN", "GOTIFY_ENABLED",
     "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ENABLED",
     "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_FROM", "SMTP_TO", "SMTP_ENABLED",
@@ -94,6 +95,16 @@ def _group_by_machine(rows: list[dict], urls: dict[str, str]) -> list[dict]:
 _AGO_UNITS = (("day", 86400), ("hour", 3600), ("minute", 60), ("second", 1))
 
 
+def _app_version() -> str:
+    if env := os.environ.get("APP_VERSION"):
+        return env
+    try:
+        with open(Path(__file__).resolve().parent.parent / "pyproject.toml", "rb") as f:
+            return tomllib.load(f)["project"]["version"]
+    except (OSError, KeyError):
+        return "dev"
+
+
 def _ago(seconds: float) -> str:
     """Humanize an elapsed duration: "2 days, 3 hours ago"."""
     s = int(max(0, seconds))
@@ -131,6 +142,7 @@ def create_app() -> FastAPI:
     # Cache buster: browsers otherwise keep the previous release's stylesheet.
     css = Path(__file__).parent / "static" / "app.css"
     templates.env.globals["css_version"] = int(css.stat().st_mtime)
+    templates.env.globals["version"] = _app_version()
     app = FastAPI(title="duplicati-collector")
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 
@@ -183,24 +195,29 @@ def create_app() -> FastAPI:
             rows = db.execute("SELECT machine, job, hours FROM job_intervals").fetchall()
         return {(m, j): h for m, j, h in rows if h}
 
-    def stale_cutoff(hours: float | None = None) -> float:
-        """Global stale cutoff (used when no per-job interval is set)."""
-        if hours is None:
+    def grace_hours(limit_hours: float) -> float:
+        """Slack after the limit: minutes when schedules are tight, hours otherwise."""
+        key, default = (
+            ("STALE_GRACE_MINUTES", "15") if limit_hours < 24 else ("STALE_GRACE_HOURS", "1")
+        )
+        try:
+            value = float(config.get(key, default) or default)
+        except ValueError:
+            value = float(default)
+        return max(0.0, value / 60 if key == "STALE_GRACE_MINUTES" else value)
+
+    def job_limit(machine, job) -> tuple[float, float, str]:
+        """(hours between successes, grace hours, where the limit comes from)."""
+        hours = job_interval_map().get((machine, job))
+        if hours:
+            source = "per-job frequency"
+        else:
             try:
                 hours = float(config.get("STALE_HOURS", "24") or "24")
             except ValueError:
                 hours = 24.0
-        return time.time() - hours * 3600
-
-    def job_limit(machine, job) -> tuple[float, str]:
-        """(hours allowed between successes, where that limit comes from)."""
-        hours = job_interval_map().get((machine, job))
-        if hours:
-            return hours, "per-job interval"
-        try:
-            return float(config.get("STALE_HOURS", "24") or "24"), "global limit"
-        except ValueError:
-            return 24.0, "global limit"
+            source = "global limit"
+        return hours, grace_hours(hours), source
 
     def attention_reason(row: tuple) -> str:
         """Why a latest_rows row is flagged and what clears it; "" when it isn't."""
@@ -210,14 +227,18 @@ def create_app() -> FastAPI:
                 f"The latest report is {result or 'Unknown'}, not Success. Fix the cause"
                 " (see this job's messages or Duplicati's log); the next successful run clears this."
             )
-        hours, source = job_limit(machine, job)
-        if received_at >= stale_cutoff(hours):
+        hours, grace, source = job_limit(machine, job)
+        if received_at >= time.time() - (hours + grace) * 3600:
             return ""
         every = f"{hours / 24:g} days" if hours >= 48 and hours % 24 == 0 else f"{hours:g} hours"
+        grace_text = (
+            f"{grace * 60:g} min" if grace < 1
+            else "1 hour" if grace == 1 else f"{grace:g} hours"
+        )
         return (
             f"Last success was {_ago(time.time() - received_at)}, but one is expected every"
-            f" {every} ({source}). Check that Duplicati ran and can reach the collector."
-            " If this job runs less often, raise its interval."
+            f" {every} ({source}, +{grace_text} grace). Check that Duplicati ran and can reach"
+            " the collector. If this job runs less often, set a longer frequency in Settings."
         )
 
     def is_stale(row: tuple) -> bool:
@@ -373,7 +394,7 @@ def create_app() -> FastAPI:
                 if key not in alerted:
                     alerted.add(key)
                     machine, job = row[0], row[1]
-                    hours, source = job_limit(machine, job)
+                    hours, _grace, source = job_limit(machine, job)
                     alerts.notify(*alerts.format_stale(
                         machine, job, row[3], _ago(time.time() - row[8]), hours, source
                     ))
@@ -445,7 +466,9 @@ def create_app() -> FastAPI:
     def _send_digest(mode: str, force_email: bool = False) -> tuple[str, bool, bool]:
         digest = _build_digest(weeks_back=1)
         text, html = alerts.format_digest(digest)
-        push_ok = alerts.notify("Duplicati weekly digest", text)
+        push_ok = alerts.notify(
+            "Duplicati weekly digest", text, html=alerts.format_digest_telegram(digest)
+        )
         email = force_email or mode == "dashboard+email"
         smtp_ok = (
             alerts.smtp_send("Duplicati weekly digest", text, html)
@@ -495,7 +518,7 @@ def create_app() -> FastAPI:
     def _settings_ctx(token: str | None, test_result: str = "",
                       values: dict | None = None, alert_source: str | None = None) -> dict:
         unlocked = token_valid(token)
-        # Use grouped machines (with job rows) like the dashboard for the Job intervals section
+        # Use grouped machines (with job rows) like the dashboard for the backup frequency section
         groups = _group_by_machine(
             [{
                 "machine": m, "job": j, "operation": o, "result": r, "stale": False,

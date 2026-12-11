@@ -17,7 +17,8 @@ RUN groupadd -g 1000 collector && useradd -u 1000 -g collector -m collector && m
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
-ENV DATA_DIR=/data PORT=8080
+ARG APP_VERSION
+ENV DATA_DIR=/data PORT=8080 APP_VERSION=${APP_VERSION}
 EXPOSE 8080
 VOLUME /data
 

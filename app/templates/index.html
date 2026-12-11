@@ -58,7 +58,7 @@
       {% if row.reason %}
       <tr class="problem-row {{ 'stale has-problems' if lines else 'stale' }}"><td colspan="8">
         <div class="reason"><strong>Needs attention:</strong> {{ row.reason }}
-          {% if row.result == 'Success' %}<a href="/settings#job-intervals">Job intervals →</a>{% endif %}</div>
+          {% if row.result == 'Success' %}<a href="/settings#backup-frequency">Backup frequency →</a>{% endif %}</div>
       </td></tr>
       {% endif %}
       {% if lines %}
