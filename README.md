@@ -6,7 +6,7 @@ https://github.com/linuxserver/docker-plex
 [![Docker Pulls](https://img.shields.io/docker/pulls/hitluca94/duplicati-collector.svg?logo=docker&style=for-the-badge)](https://hub.docker.com/repository/docker/hitluca94/duplicati-collector)
 [![Docker Image Size](https://img.shields.io/docker/image-size/hitluca94/duplicati-collector/latest?logo=docker&style=for-the-badge)](https://hub.docker.com/repository/docker/hitluca94/duplicati-collector)
 [![CI](https://img.shields.io/github/actions/workflow/status/HitLuca/duplicati-collector/ci.yml?branch=main&style=for-the-badge&label=lint%20%26%20tests)](https://github.com/HitLuca/duplicati-collector/actions)
-[![GitHub Release](https://img.shields.io/github/v/release/HitLuca/duplicati-collector?style=for-the-badge)](https://github.com/HitLuca/duplicati-collector/releases)
+[![GitHub Tag](https://img.shields.io/github/v/tag/HitLuca/duplicati-collector?style=for-the-badge)](https://github.com/HitLuca/duplicati-collector/tags)
 
 <img src="app/static/icon.svg" width="96" height="96" alt="duplicati-collector icon">
 
